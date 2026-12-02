@@ -1,7 +1,7 @@
 {
   "version": 2,
   "builds": [
-    { "src": "main.py", "use": "@vercel/python" },
+    { "src": "main.py", "use": "@vercel/python", "config": { "includeFiles": ["database/**"] } },
     { "src": "*.html", "use": "@vercel/static" },
     { "src": "assets/**", "use": "@vercel/static" }
   ],

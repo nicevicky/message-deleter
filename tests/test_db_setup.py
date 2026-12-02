@@ -59,6 +59,33 @@ class MissingTableTests(unittest.TestCase):
     def test_unrelated_error_not_masked(self):
         self.assertFalse(db_setup.is_missing_table(RuntimeError("permission denied")))
 
+    def test_reads_table_name_from_postgrest_error(self):
+        exc = RuntimeError(
+            "{'message': \"Could not find the table 'public.group_stats_daily' "
+            "in the schema cache\", 'code': 'PGRST205'}")
+        self.assertEqual(db_setup.missing_table_name(exc), "group_stats_daily")
+
+    def test_reads_table_name_from_pg_error(self):
+        exc = RuntimeError('relation "public.blocked_domains" does not exist')
+        self.assertEqual(db_setup.missing_table_name(exc), "blocked_domains")
+
+    def test_setup_instructions_are_actionable(self):
+        message = db_setup.setup_instructions("scheduled_posts")
+        self.assertIn("scheduled_posts", message)
+        self.assertIn("DATABASE_URL", message)
+        self.assertIn("/run-migration", message)
+        self.assertNotIn("PGRST205", message)
+
+    def test_repair_is_a_noop_without_database_url(self):
+        import os
+        original = {name: os.environ.pop(name, None) for name in db_setup._URL_VARS}
+        try:
+            self.assertFalse(db_setup.repair_once("groups"))
+        finally:
+            for name, value in original.items():
+                if value is not None:
+                    os.environ[name] = value
+
 
 class ExpectedTablesTests(unittest.TestCase):
     def test_lists_schema_tables(self):

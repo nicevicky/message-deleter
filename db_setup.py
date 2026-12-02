@@ -24,6 +24,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -76,6 +78,30 @@ def is_missing_table(exc: BaseException) -> bool:
     if isinstance(code, str) and code in ("PGRST205", "42P01"):
         return True
     return any(marker in text for marker in MISSING_TABLE_MARKERS)
+
+
+_MISSING_TABLE_RE = re.compile(
+    r"(?:table|relation)\s+['\"]?(?:public\.)?([a-z0-9_]+)", re.I)
+
+
+def missing_table_name(exc: BaseException) -> Optional[str]:
+    """Extract the table name from a missing-table error, if it names one."""
+    if not is_missing_table(exc):
+        return None
+    match = _MISSING_TABLE_RE.search(str(exc))
+    return match.group(1).lower() if match else None
+
+
+def setup_instructions(table: Optional[str] = None) -> str:
+    """Human-readable, actionable message for a missing table."""
+    subject = (f"Table public.{table} is missing" if table
+               else "The database schema is out of date")
+    return (
+        f"{subject}. Add DATABASE_URL (Supabase → Project Settings → Database → "
+        "Connection string → URI) to the environment and restart the app, or call "
+        "GET /run-migration with the X-Cron-Secret header to create every missing "
+        "table. Existing tables and rows are never changed."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -403,6 +429,39 @@ def ensure_schema(url: Optional[str] = None, include_migrations: bool = True,
 
 
 _auto_applied = False
+_repair_lock = threading.Lock()
+_last_repair = {"at": 0.0, "ok": False, "table": None}
+
+
+def repair_once(table: Optional[str] = None, cooldown: float = 300.0) -> bool:
+    """Create missing tables from inside a request, at most once per cooldown.
+
+    Triggered lazily when a query reports a missing table (PGRST205/42P01), so
+    a stale or incomplete database heals on the first page load instead of
+    showing the same error on every page. Returns ``True`` when the schema run
+    succeeded. No-op without ``DATABASE_URL``.
+    """
+    if not database_url():
+        return False
+    now = time.monotonic()
+    with _repair_lock:
+        if _last_repair["at"] and now - _last_repair["at"] < cooldown:
+            return bool(_last_repair["ok"])
+        try:
+            report = ensure_schema()
+        except Exception as exc:  # noqa: BLE001 - never break the request
+            logger.warning("Schema repair failed: %s", exc)
+            ok = False
+        else:
+            ok = bool(report.get("ok"))
+            if report.get("created_tables"):
+                logger.info("Schema repair created: %s",
+                            ", ".join(report["created_tables"]))
+            if report.get("missing_tables"):
+                logger.warning("Schema repair still missing: %s",
+                               ", ".join(report["missing_tables"]))
+        _last_repair.update({"at": now, "ok": ok, "table": table})
+        return ok
 
 
 def ensure_schema_if_configured() -> Optional[Dict[str, Any]]:

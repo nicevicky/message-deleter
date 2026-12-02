@@ -123,9 +123,16 @@ recorded in `public.schema_migrations`. The runner finishes with
 `notify pgrst, 'reload schema'`, which clears the
 `PGRST205 ... could not find the table in the schema cache` error.
 
-If `DATABASE_URL` is unset the rest of the app keeps working; reads of optional
-tables such as `group_stats_daily` degrade to empty analytics instead of
-returning a 502.
+The schema check also runs lazily: if any dashboard or bot query reports a
+missing table (`PGRST205` / `42P01`), the app creates the missing tables once
+and retries the query. Optional reads such as `group_stats_daily` degrade to
+empty analytics instead of failing a page, and writes return an actionable
+message naming the table and the fix instead of the raw PostgREST payload.
+
+On Vercel, `vercel.json` bundles `database/**` with the Python function
+(`includeFiles`), so `schema.sql` and the migrations are available at runtime.
+If `DATABASE_URL` is unset the rest of the app keeps working, but missing
+tables can only be reported, never created — add the URI and redeploy.
 
 ### Telegram webhook setup
 

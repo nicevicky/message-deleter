@@ -46,20 +46,68 @@ def db():
     return supabase
 
 
-def soft_query(build, default, label: str):
-    """Run a query that is allowed to be missing from the database.
+def _repair_and_retry(build, label: str):
+    """Run a query, creating missing tables and retrying once when needed.
 
-    Optional tables (for example ``group_stats_daily`` on a project that has
-    not run the newest migration yet) fall back to ``default`` instead of
-    turning the whole endpoint into a 502. Every other error is still raised.
+    A missing table (PGRST205 from PostgREST, 42P01 from PostgreSQL) is not a
+    permanent condition: when ``DATABASE_URL`` is configured this triggers one
+    idempotent schema run and retries the query, so a project that never
+    applied ``database/schema.sql`` heals itself instead of showing the same
+    error on every page. Without ``DATABASE_URL`` the failure is translated
+    into an actionable 503 rather than the raw PostgREST payload.
     """
     try:
         return build()
     except Exception as exc:
+        if not db_setup.is_missing_table(exc):
+            raise
+        table = db_setup.missing_table_name(exc) or label
+        logger.warning(f"Missing table during {label}: {exc}")
+        if not db_setup.database_url():
+            raise HTTPException(
+                status_code=503, detail=db_setup.setup_instructions(table)
+            ) from exc
+        db_setup.repair_once(table)
+        try:
+            return build()
+        except Exception as retry_exc:
+            if db_setup.is_missing_table(retry_exc):
+                raise HTTPException(
+                    status_code=503,
+                    detail=db_setup.setup_instructions(
+                        db_setup.missing_table_name(retry_exc) or table),
+                ) from retry_exc
+            raise
+
+
+def db_read(build, default, label: str):
+    """Read a table that may not exist yet; degrade instead of failing the page."""
+    try:
+        return _repair_and_retry(build, label)
+    except HTTPException:
+        return default
+    except Exception as exc:
         if db_setup.is_missing_table(exc):
-            logger.warning(f"Optional table unavailable ({label}): {exc}")
+            logger.warning(f"Table unavailable ({label}): {exc}")
             return default
         raise
+
+
+def db_error(exc: BaseException, label: str = "query") -> HTTPException:
+    """Translate a database failure into a useful HTTP error."""
+    if db_setup.is_missing_table(exc):
+        table = db_setup.missing_table_name(exc) or label
+        db_setup.repair_once(table)
+        return HTTPException(
+            status_code=503, detail=db_setup.setup_instructions(table)
+        )
+    logger.warning(f"Database error ({label}): {exc}")
+    return HTTPException(status_code=502, detail=f"Database error: {exc}")
+
+
+def soft_query(build, default, label: str):
+    """Backwards-compatible alias for optional-table reads."""
+    return db_read(build, default, label)
 
 
 # ---------------------------------------------------------------------------
@@ -217,31 +265,27 @@ async def overview(uid: int = Depends(current_uid)):
     recent = []
     if ids:
         try:
-            counts["warnings"] = (
-                db().table("warnings").select("id", count="exact").in_("chat_id", ids).execute().count or 0
-            )
-            counts["bans"] = (
-                db().table("bans").select("id", count="exact").in_("chat_id", ids)
-                .eq("is_active", True).execute().count or 0
-            )
-            counts["mutes"] = (
-                db().table("mutes").select("id", count="exact").in_("chat_id", ids)
-                .eq("is_active", True).execute().count or 0
-            )
-            counts["pending_reports"] = (
-                db().table("reports").select("id", count="exact").in_("chat_id", ids)
-                .eq("status", "pending").execute().count or 0
-            )
-            counts["pending_joins"] = (
-                db().table("join_requests").select("id", count="exact").in_("chat_id", ids)
-                .eq("status", "pending").execute().count or 0
-            )
-            recent = (
-                db().table("moderation_logs").select("*").in_("chat_id", ids)
-                .order("created_at", desc=True).limit(12).execute().data or []
-            )
+            counts["warnings"] = db_read(
+                lambda: db().table("warnings").select("id", count="exact").in_("chat_id", ids).execute().count or 0,
+                0, "warnings")
+            counts["bans"] = db_read(
+                lambda: db().table("bans").select("id", count="exact").in_("chat_id", ids)
+                .eq("is_active", True).execute().count or 0, 0, "bans")
+            counts["mutes"] = db_read(
+                lambda: db().table("mutes").select("id", count="exact").in_("chat_id", ids)
+                .eq("is_active", True).execute().count or 0, 0, "mutes")
+            counts["pending_reports"] = db_read(
+                lambda: db().table("reports").select("id", count="exact").in_("chat_id", ids)
+                .eq("status", "pending").execute().count or 0, 0, "reports")
+            counts["pending_joins"] = db_read(
+                lambda: db().table("join_requests").select("id", count="exact").in_("chat_id", ids)
+                .eq("status", "pending").execute().count or 0, 0, "join_requests")
+            recent = db_read(
+                lambda: db().table("moderation_logs").select("*").in_("chat_id", ids)
+                .order("created_at", desc=True).limit(12).execute().data or [],
+                [], "moderation_logs")
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+            raise db_error(exc, "overview") from exc
     return {"counts": counts, "recent_logs": recent, "groups": groups[:5]}
 
 
@@ -283,7 +327,7 @@ async def update_group(chat_id: int, payload: GroupSettingsUpdate, uid: int = De
             "metadata": {"fields": sorted(data.keys())},
         }).execute()
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+        raise db_error(exc) from exc
     return {"status": "ok", "updated": sorted(data.keys())}
 
 
@@ -309,7 +353,7 @@ async def add_word(chat_id: int, body: WordBody, uid: int = Depends(current_uid)
             on_conflict=("chat_id,word" if body.kind == "word" else "chat_id,domain"),
         ).execute()
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+        raise db_error(exc) from exc
     return {"status": "ok", "value": value}
 
 
@@ -327,7 +371,7 @@ async def remove_word(
     try:
         db().table(table).delete().eq("chat_id", chat_id).eq(column, value.strip().lower()).execute()
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+        raise db_error(exc) from exc
     return {"status": "ok"}
 
 
@@ -336,12 +380,15 @@ async def moderation(limit: int = Query(default=50, ge=1, le=200), uid: int = De
     ids = owned_group_ids(uid)
     if not ids:
         return {"warnings": [], "bans": [], "mutes": []}
-    try:
-        warnings = db().table("warnings").select("*").in_("chat_id", ids).order("warned_at", desc=True).limit(limit).execute().data or []
-        bans = db().table("bans").select("*").in_("chat_id", ids).eq("is_active", True).order("banned_at", desc=True).limit(limit).execute().data or []
-        mutes = db().table("mutes").select("*").in_("chat_id", ids).eq("is_active", True).order("muted_at", desc=True).limit(limit).execute().data or []
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+    warnings = db_read(
+        lambda: db().table("warnings").select("*").in_("chat_id", ids).order("warned_at", desc=True).limit(limit).execute().data or [],
+        [], "warnings")
+    bans = db_read(
+        lambda: db().table("bans").select("*").in_("chat_id", ids).eq("is_active", True).order("banned_at", desc=True).limit(limit).execute().data or [],
+        [], "bans")
+    mutes = db_read(
+        lambda: db().table("mutes").select("*").in_("chat_id", ids).eq("is_active", True).order("muted_at", desc=True).limit(limit).execute().data or [],
+        [], "mutes")
     return {"warnings": warnings, "bans": bans, "mutes": mutes}
 
 
@@ -394,7 +441,7 @@ async def moderation_action(action: str, body: ModerationAction, uid: int = Depe
                 .execute().count or 0
             )
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+            raise db_error(exc) from exc
         return {"status": "ok", "action": action, "warnings": count}
 
     if action == "mute":
@@ -450,7 +497,7 @@ async def moderation_action(action: str, body: ModerationAction, uid: int = Depe
             "action": action, "reason": reason,
         }).execute()
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+        raise db_error(exc) from exc
     return {"status": "ok", "action": action}
 
 
@@ -459,10 +506,9 @@ async def reports(uid: int = Depends(current_uid)):
     ids = owned_group_ids(uid)
     if not ids:
         return {"reports": []}
-    try:
-        rows = db().table("reports").select("*").in_("chat_id", ids).order("reported_at", desc=True).limit(100).execute().data or []
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+    rows = db_read(
+        lambda: db().table("reports").select("*").in_("chat_id", ids).order("reported_at", desc=True).limit(100).execute().data or [],
+        [], "reports")
     return {"reports": rows}
 
 
@@ -487,7 +533,7 @@ async def update_report(report_id: int, body: ReportUpdate, uid: int = Depends(c
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+        raise db_error(exc) from exc
     return {"status": "ok"}
 
 
@@ -496,10 +542,9 @@ async def join_requests(uid: int = Depends(current_uid)):
     ids = owned_group_ids(uid)
     if not ids:
         return {"requests": []}
-    try:
-        rows = db().table("join_requests").select("*").in_("chat_id", ids).eq("status", "pending").order("requested_at", desc=True).limit(100).execute().data or []
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+    rows = db_read(
+        lambda: db().table("join_requests").select("*").in_("chat_id", ids).eq("status", "pending").order("requested_at", desc=True).limit(100).execute().data or [],
+        [], "join_requests")
     return {"requests": rows}
 
 
@@ -654,7 +699,7 @@ async def update_channel(
     try:
         db().table("channel_settings").update(data).eq("channel_id", channel_id).execute()
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+        raise db_error(exc) from exc
     return {"status": "ok", "updated": sorted(k for k in data if k != "updated_at")}
 
 
@@ -664,14 +709,11 @@ async def list_channel_posts(
     uid: int = Depends(current_uid),
 ):
     require_channel(uid, channel_id)
-    try:
-        rows = (
-            db().table("scheduled_posts").select("*")
-            .eq("channel_id", channel_id).order("created_at", desc=True)
-            .limit(limit).execute().data or []
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+    rows = db_read(
+        lambda: db().table("scheduled_posts").select("*")
+        .eq("channel_id", channel_id).order("created_at", desc=True)
+        .limit(limit).execute().data or [],
+        [], "scheduled_posts")
     return {"posts": rows}
 
 
@@ -700,7 +742,7 @@ async def create_channel_post(
     try:
         result = db().table("scheduled_posts").insert(row).execute()
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+        raise db_error(exc) from exc
     return {"status": "ok", "post": (result.data or [row])[0]}
 
 
@@ -722,7 +764,7 @@ async def cancel_channel_post(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+        raise db_error(exc) from exc
     return {"status": "ok"}
 
 
@@ -730,16 +772,15 @@ async def cancel_channel_post(
 async def analytics(chat_id: int, uid: int = Depends(current_uid)):
     require_group(uid, chat_id)
     since = (datetime.now(timezone.utc).date() - timedelta(days=29)).isoformat()
-    try:
-        stats = soft_query(
-            lambda: db().table("group_stats_daily").select("*").eq("chat_id", chat_id).gte("day", since).order("day").execute().data or [],
-            [], "group_stats_daily") or []
-        top = db().table("group_members").select("user_id,username,first_name,message_count").eq("chat_id", chat_id).order("message_count", desc=True).limit(10).execute().data or []
-        logs = soft_query(
-            lambda: db().table("moderation_logs").select("action").eq("chat_id", chat_id).gte("created_at", since).execute().data or [],
-            [], "moderation_logs") or []
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+    stats = db_read(
+        lambda: db().table("group_stats_daily").select("*").eq("chat_id", chat_id).gte("day", since).order("day").execute().data or [],
+        [], "group_stats_daily")
+    top = db_read(
+        lambda: db().table("group_members").select("user_id,username,first_name,message_count").eq("chat_id", chat_id).order("message_count", desc=True).limit(10).execute().data or [],
+        [], "group_members")
+    logs = db_read(
+        lambda: db().table("moderation_logs").select("action").eq("chat_id", chat_id).gte("created_at", since).execute().data or [],
+        [], "moderation_logs")
     actions = {}
     for row in logs:
         actions[row["action"]] = actions.get(row["action"], 0) + 1

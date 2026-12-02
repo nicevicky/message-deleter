@@ -4027,6 +4027,13 @@ async def startup_event():
                 logger.warning(f"Schema statement failed ({err.get('code')}): {err.get('error')}")
     except Exception as e:
         logger.warning(f"Automatic schema check skipped: {e}")
+    else:
+        if not db_setup.database_url():
+            logger.warning(
+                "DATABASE_URL is not set — missing tables cannot be created "
+                "automatically. Add the Supabase PostgreSQL URI (or call "
+                "/run-migration with DATABASE_URL configured) so pages stop "
+                "reporting PGRST205 for missing tables.")
 
     if not TELEGRAM_BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN is not set — bot handlers are disabled "
