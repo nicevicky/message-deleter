@@ -1,7 +1,15 @@
 import os
 import logging
 import re
+import json
+import time
+import hashlib
+import hmac
+import asyncio
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+
 from fastapi import FastAPI, Request, Response
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -16,9 +24,10 @@ from telegram.ext import (
 )
 from supabase import create_client, Client
 from dotenv import load_dotenv
-import asyncio
-import requests as http_requests
-import json
+
+import security
+import moderation
+from dashboard_api import router as dashboard_router
 
 load_dotenv()
 
@@ -33,40 +42,161 @@ SUPABASE_KEY       = os.getenv("SUPABASE_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 WEBHOOK_URL        = os.getenv("WEBHOOK_URL")
 GEMINI_API_KEY     = os.getenv("GEMINI_API_KEY")
+CRON_SECRET        = os.getenv("CRON_SECRET")
+
+# Webhook authenticity. Telegram's secret_token is derived from the bot token
+# when WEBHOOK_SECRET is not supplied, so protection works with zero extra
+# configuration. Override with WEBHOOK_SECRET for independent rotation.
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or (
+    hashlib.sha256((TELEGRAM_BOT_TOKEN or "").encode()).hexdigest()[:48]
+)
+
+if not SUPABASE_URL or not SUPABASE_KEY:
+    raise RuntimeError("SUPABASE_URL and SUPABASE_KEY must be configured")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI()
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    await startup_event()
+    yield
+
+
+app = FastAPI(title="GroupPilot", version="2.0.0", lifespan=_lifespan)
+app.include_router(dashboard_router)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    # Telegram Web embeds Mini Apps in an iframe; allow Telegram origins only.
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org")
+    return response
+
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_UI_PAGES = {
+    "index", "home", "groups", "group-settings", "moderation",
+    "reports", "join-requests", "profile", "admin",
+}
+
 ptb_application = None
 
 # ── In-memory caches ──────────────────────────────────────────────────────────
 _force_sub_cache:  dict = {}
 _membership_cache: dict = {}
+_settings_cache:   dict = {}
 _FORCE_SUB_TTL   = 120
 _MEMBERSHIP_TTL  = 90
+_SETTINGS_TTL    = 20
+_seen_updates: "OrderedDict[int, float]" = OrderedDict()
+_SEEN_LIMIT = 5000
+
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SAFE CHAT-ID PARSER  — always rsplit("_",1)[-1]  never crashes on multi-
-# underscore callbacks like toggle_joindel_123 or ch_toggle_approve_123
+# SAFE CHAT-ID PARSER — always rsplit("_",1)[-1]. Returns 0 instead of
+# raising on forged/malformed callback data.
 # ─────────────────────────────────────────────────────────────────────────────
 def _cid(data: str) -> int:
-    return int(data.rsplit("_", 1)[-1])
+    return security.safe_int((data or "").rsplit("_", 1)[-1], 0) or 0
+
+
+def _seen_update(update_id) -> bool:
+    """Return True when this update was already processed (best effort)."""
+    if update_id is None:
+        return False
+    now = time.monotonic()
+    while _seen_updates and now - next(iter(_seen_updates.values())) > 600:
+        _seen_updates.popitem(last=False)
+    uid = int(update_id)
+    if uid in _seen_updates:
+        return True
+    _seen_updates[uid] = now
+    if len(_seen_updates) > _SEEN_LIMIT:
+        _seen_updates.popitem(last=False)
+    return False
+
+
+async def ensure_application():
+    """Make sure the PTB application exists (serverless cold starts)."""
+    global ptb_application
+    if ptb_application is None:
+        await startup_event()
+    return ptb_application
+
+
+def _service_request_ok(request: Request) -> bool:
+    """Authorise cron/service endpoints with CRON_SECRET (Bearer or header)."""
+    if not CRON_SECRET:
+        return False
+    supplied = request.headers.get("x-cron-secret") or ""
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        supplied = auth.split(" ", 1)[1].strip()
+    return security.verify_webhook_secret(supplied, CRON_SECRET)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # UTILITY HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
-def is_forwarded_or_channel_message(message) -> bool:
-    if message.forward_origin is not None:
+def is_forwarded_message(message) -> bool:
+    """True for every forwarded message, including legacy Bot API fields.
+
+    Bot API 7+ always sends ``forward_origin``; the older fields are kept so
+    updates queued by an older library version are still caught.
+    """
+    if getattr(message, "forward_origin", None) is not None:
         return True
-    if message.sender_chat and message.sender_chat.type == ChatType.CHANNEL:
+    if getattr(message, "forward_from", None) is not None:
         return True
-    if message.entities:
-        e = message.entities[0]
-        if e.offset == 0 and e.type in ('bold', 'text_link'):
-            if e.type == 'text_link' and 't.me' in (e.url or ''):
-                return True
+    if getattr(message, "forward_from_chat", None) is not None:
+        return True
+    if getattr(message, "forward_sender_name", None):
+        return True
     return False
+
+
+def is_channel_sender(message) -> bool:
+    """True when the message was sent on behalf of a channel."""
+    sender_chat = getattr(message, "sender_chat", None)
+    return bool(sender_chat and getattr(sender_chat, "type", None) == ChatType.CHANNEL)
+
+
+def sender_channel_id(message) -> int:
+    return int(message.sender_chat.id) if is_channel_sender(message) else 0
+
+
+def is_forwarded_or_channel_message(message) -> bool:
+    return is_forwarded_message(message) or is_channel_sender(message)
+
+
+async def channel_sender_is_group_admin(message, chat, context) -> bool:
+    """A channel may only speak in a group when it is an admin of that group.
+
+    Telegram enforces this for anonymous admins, but a linked channel or a
+    stale/forged update can still carry ``sender_chat``. Confirm it against
+    the live administrator list before trusting the message.
+    """
+    channel_id = sender_channel_id(message)
+    if not channel_id or channel_id == chat.id:
+        return True
+    try:
+        member = await context.bot.get_chat_member(chat.id, channel_id)
+        if member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+            return True
+    except Exception:
+        pass
+    try:
+        admins = await context.bot.get_chat_administrators(chat.id)
+        return any(int(a.user.id) == channel_id for a in admins)
+    except Exception:
+        return False
 
 
 def is_deleted_account(user) -> bool:
@@ -113,19 +243,20 @@ def build_inline_keyboard(buttons: list):
     return InlineKeyboardMarkup(kb)
 
 
-def escape_markdown_v2(text: str) -> str:
-    """Escape special chars for MarkdownV2."""
-    special = r'\_*[]()~`>#+-=|{}.!'
-    return re.sub(r'([' + re.escape(special) + r'])', r'\\\1', text)
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # DATABASE — GROUPS
 # ─────────────────────────────────────────────────────────────────────────────
 async def get_group_settings(chat_id: int):
+    """Read group settings with a short TTL cache (per-message hot path)."""
+    now = time.monotonic()
+    cached = _settings_cache.get(chat_id)
+    if cached and now - cached[1] < _SETTINGS_TTL:
+        return cached[0]
     try:
         r = supabase.table('groups').select("*").eq('chat_id', chat_id).execute()
-        return r.data[0] if r.data else None
+        value = r.data[0] if r.data else None
+        _settings_cache[chat_id] = (value, now)
+        return value
     except Exception as e:
         logger.error(f"get_group_settings: {e}"); return None
 
@@ -236,7 +367,7 @@ async def get_active_mute(chat_id, user_id):
         r = supabase.table('mutes').select("*").eq('chat_id', chat_id).eq('user_id', user_id).eq('is_active', True).execute()
         if r.data:
             md = r.data[0]
-            if datetime.now(timezone.utc) > datetime.fromisoformat(md['mute_until']):
+            if datetime.now(timezone.utc) > datetime.fromisoformat(md['mute_until'].replace('Z', '+00:00')):
                 await unmute_user_in_db(chat_id, user_id); return None
             return md
         return None
@@ -298,6 +429,8 @@ async def add_group_to_db(chat_id, chat_title, added_by, username, bot_is_admin,
             "welcome_message": _g('welcome_message', None),
             "welcome_timer": _g('welcome_timer', 0),
             "delete_join_messages": _g('delete_join_messages', False),
+            "block_forwards": _g('block_forwards', True),
+            "delete_commands": _g('delete_commands', True),
             "max_warnings": _g('max_warnings', 3),
             "require_approval": _g('require_approval', False),
             "auto_approve": _g('auto_approve', False),
@@ -354,6 +487,16 @@ async def upsert_user(telegram_id, username=None, first_name=None, last_name=Non
 
 
 async def upsert_group_member(chat_id, user_id, username=None, first_name=None):
+    # Atomic upsert via RPC when the schema is applied; avoids lost updates
+    # under concurrent messages from the same user.
+    try:
+        supabase.rpc('bump_group_member', {
+            'p_chat_id': chat_id, 'p_user_id': user_id,
+            'p_username': username, 'p_first_name': first_name,
+        }).execute()
+        return
+    except Exception:
+        pass
     try:
         ex = supabase.table('group_members').select("*").eq('chat_id', chat_id).eq('user_id', user_id).execute()
         if ex.data:
@@ -499,34 +642,35 @@ async def decrement_member_count(chat_id):
 
 
 async def update_promotion_setting(chat_id, v):
-    supabase.table('groups').update({"delete_promotions": v}).eq('chat_id', chat_id).execute()
+    await update_setting(chat_id, delete_promotions=v)
 
 async def update_link_setting(chat_id, v):
-    supabase.table('groups').update({"delete_links": v}).eq('chat_id', chat_id).execute()
+    await update_setting(chat_id, delete_links=v)
 
 async def update_warning_timer(chat_id, seconds):
-    supabase.table('groups').update({"warning_timer": seconds}).eq('chat_id', chat_id).execute()
+    await update_setting(chat_id, warning_timer=seconds)
 
 async def update_word_limit(chat_id, limit):
-    supabase.table('groups').update({"max_word_count": limit}).eq('chat_id', chat_id).execute()
+    await update_setting(chat_id, max_word_count=limit)
 
 async def update_welcome_message(chat_id, welcome_html, timer):
-    supabase.table('groups').update({"welcome_message": welcome_html, "welcome_timer": timer}).eq('chat_id', chat_id).execute()
+    await update_setting(chat_id, welcome_message=welcome_html, welcome_timer=timer)
 
 async def update_delete_join_messages(chat_id, v):
-    supabase.table('groups').update({"delete_join_messages": v}).eq('chat_id', chat_id).execute()
+    await update_setting(chat_id, delete_join_messages=v)
 
 async def update_max_warnings(chat_id, mw):
     if not (3 <= mw <= 31):
         raise ValueError("3-31 only")
-    supabase.table('groups').update({"max_warnings": mw}).eq('chat_id', chat_id).execute()
+    await update_setting(chat_id, max_warnings=mw)
 
 async def update_sticker_protect(chat_id, v):
-    supabase.table('groups').update({"sticker_protect": v}).eq('chat_id', chat_id).execute()
+    await update_setting(chat_id, sticker_protect=v)
 
 async def update_setting(chat_id, **kwargs):
     try:
         supabase.table('groups').update(kwargs).eq('chat_id', chat_id).execute()
+        _settings_cache.pop(chat_id, None)
     except Exception as e:
         logger.error(f"update_setting: {e}")
 
@@ -654,39 +798,218 @@ async def is_user_onboarded(channel_id, user_id) -> bool:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# SECURITY — audit logging, CAPTCHA, domain policy, delegated staff
+# ─────────────────────────────────────────────────────────────────────────────
+def esc(value) -> str:
+    """Escape untrusted text before interpolating into Telegram HTML."""
+    return security.escape_html(value)
+
+
+async def log_moderation(chat_id, action, actor_id=0, target_id=None, reason=None, metadata=None):
+    """Persist an audit record and mirror it to the group's log channel."""
+    payload = {
+        "chat_id": chat_id, "actor_id": actor_id, "target_id": target_id,
+        "action": action, "reason": reason, "metadata": metadata or {},
+    }
+    try:
+        supabase.table('moderation_logs').insert(payload).execute()
+    except Exception as e:
+        logger.error(f"log_moderation insert: {e}")
+    try:
+        settings = await get_group_settings(chat_id)
+        log_channel = settings.get('log_channel_id') if settings else None
+        bot = ptb_application.bot if ptb_application else None
+        if log_channel and bot:
+            text = (
+                f"🛡️ <b>{esc(action.replace('_', ' ').title())}</b>\n"
+                f"Chat: <code>{chat_id}</code>\n"
+                f"Actor: <code>{actor_id or 'system'}</code>\n"
+            )
+            if target_id:
+                text += f"Target: <code>{target_id}</code>\n"
+            if reason:
+                text += f"Reason: {esc(reason)[:800]}\n"
+            text += f"Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+            await bot.send_message(log_channel, text, parse_mode='HTML')
+    except Exception as e:
+        logger.debug(f"log_moderation channel: {e}")
+
+
+async def bump_daily_stat(chat_id, messages=0, joins=0, leaves=0, spam=0):
+    try:
+        supabase.rpc('bump_daily_stat', {
+            'p_chat_id': chat_id,
+            'p_day': datetime.now(timezone.utc).date().isoformat(),
+            'p_messages': messages, 'p_joins': joins,
+            'p_leaves': leaves, 'p_spam': spam,
+        }).execute()
+    except Exception as e:
+        logger.debug(f"bump_daily_stat: {e}")
+
+
+_domain_cache: dict = {}
+_DOMAIN_TTL = 60
+
+
+async def get_domain_list(chat_id, table):
+    key = (chat_id, table)
+    now = time.monotonic()
+    cached = _domain_cache.get(key)
+    if cached and now - cached[1] < _DOMAIN_TTL:
+        return cached[0]
+    try:
+        rows = supabase.table(table).select("domain").eq('chat_id', chat_id).execute().data or []
+        value = {r['domain'] for r in rows if r.get('domain')}
+        _domain_cache[key] = (value, now)
+        return value
+    except Exception as e:
+        logger.error(f"get_domain_list {table}: {e}")
+        return set()
+
+
+async def get_domain_policy(chat_id):
+    return (await get_domain_list(chat_id, 'blocked_domains'),
+            await get_domain_list(chat_id, 'trusted_domains'))
+
+
+async def add_domain(chat_id, table, domain, added_by):
+    try:
+        supabase.table(table).upsert(
+            {"chat_id": chat_id, "domain": domain, "added_by": added_by},
+            on_conflict='chat_id,domain').execute()
+        return True
+    except Exception as e:
+        logger.error(f"add_domain {table}: {e}"); return False
+
+
+async def remove_domain(chat_id, table, domain):
+    try:
+        supabase.table(table).delete().eq('chat_id', chat_id).eq('domain', domain).execute()
+        return True
+    except Exception as e:
+        logger.error(f"remove_domain {table}: {e}"); return False
+
+
+async def get_staff_role(chat_id, user_id):
+    try:
+        r = supabase.table('group_admins').select("role").eq('chat_id', chat_id).eq('user_id', user_id).execute()
+        return r.data[0]['role'] if r.data else None
+    except Exception:
+        return None
+
+
+# Role hierarchy. Telegram admins/owner always pass, regardless of this table.
+ROLE_LEVEL = {"owner": 50, "admin": 40, "senior_moderator": 30, "moderator": 20, "helper": 10}
+ACTION_MIN_ROLE = {
+    "warn": 10, "report": 0, "mute": 20, "unmute": 20, "kick": 20,
+    "ban": 30, "unban": 30, "settings": 40, "security": 40,
+    "filters": 30, "logs": 40, "members": 30,
+}
+
+
+async def has_permission(chat_id, user_id, action, context) -> bool:
+    """Check Telegram admin status first, then delegated GroupPilot roles."""
+    if await is_user_admin(chat_id, user_id, context):
+        return True
+    role = await get_staff_role(chat_id, user_id)
+    if not role:
+        return False
+    return ROLE_LEVEL.get(role, 0) >= ACTION_MIN_ROLE.get(action, 99)
+
+
+async def require_group_admin(chat_id, user_id, context, action="settings") -> bool:
+    return await has_permission(chat_id, user_id, action, context)
+
+
+# ── CAPTCHA sessions ─────────────────────────────────────────────────────────
+async def create_captcha(chat_id, user_id, answer, message_id, timeout):
+    now = datetime.now(timezone.utc)
+    try:
+        supabase.table('captcha_sessions').upsert({
+            "chat_id": chat_id, "user_id": user_id, "answer": answer,
+            "message_id": message_id, "attempts": 0, "status": "pending",
+            "created_at": now.isoformat(),
+            "expires_at": (now + timedelta(seconds=int(timeout))).isoformat(),
+        }, on_conflict='chat_id,user_id').execute()
+    except Exception as e:
+        logger.error(f"create_captcha: {e}")
+
+
+async def get_captcha(chat_id, user_id):
+    try:
+        r = supabase.table('captcha_sessions').select("*").eq('chat_id', chat_id).eq('user_id', user_id).execute()
+        return r.data[0] if r.data else None
+    except Exception as e:
+        logger.error(f"get_captcha: {e}"); return None
+
+
+async def set_captcha_status(chat_id, user_id, status):
+    try:
+        supabase.table('captcha_sessions').update({"status": status}).eq('chat_id', chat_id).eq('user_id', user_id).execute()
+    except Exception as e:
+        logger.error(f"set_captcha_status: {e}")
+
+
+async def get_expired_captchas():
+    try:
+        r = supabase.table('captcha_sessions').select("*").eq('status', 'pending').lte(
+            'expires_at', datetime.now(timezone.utc).isoformat()).limit(100).execute()
+        return r.data or []
+    except Exception as e:
+        logger.error(f"get_expired_captchas: {e}"); return []
+
+
+_automation_cache: dict = {}
+_AUTOMATION_TTL = 60
+
+
+async def get_automations(chat_id):
+    now = time.monotonic()
+    cached = _automation_cache.get(chat_id)
+    if cached and now - cached[1] < _AUTOMATION_TTL:
+        return cached[0]
+    try:
+        rows = supabase.table('automations').select("*").eq(
+            'chat_id', chat_id).eq('enabled', True).execute().data or []
+        value = {str(r.get('trigger', '')).lower(): r for r in rows}
+        _automation_cache[chat_id] = (value, now)
+        return value
+    except Exception:
+        return {}
+
+
+async def get_enabled_automation(chat_id, trigger):
+    return (await get_automations(chat_id)).get(str(trigger).lower())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # GEMINI
 # ─────────────────────────────────────────────────────────────────────────────
 async def generate_mute_reason_with_gemini(warning_count, recent_warnings, offense_type) -> str:
+    fallback = f"Repeated violations ({offense_type})"
+    if not GEMINI_API_KEY:
+        return fallback
     try:
+        import httpx
         ws = "\n".join(f"- {w['reason']}" for w in (recent_warnings or [])[-5:]) or "None"
         prompt = (f"Generate a concise professional mute reason (2-3 sentences) for Telegram moderation.\n"
                   f"Warning count: {warning_count}\nOffense: {offense_type}\nRecent: {ws}\nUnder 150 chars.")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-        r = http_requests.post(url, headers={"Content-Type": "application/json"},
-                               data=json.dumps({"contents": [{"parts": [{"text": prompt}]}],
-                                                "generationConfig": {"maxOutputTokens": 100}}), timeout=5)
+        async with httpx.AsyncClient(timeout=5) as client:
+            r = await client.post(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                json={"contents": [{"parts": [{"text": prompt}]}],
+                      "generationConfig": {"maxOutputTokens": 100}})
         if r.status_code == 200:
-            return r.json()['candidates'][0]['content']['parts'][0]['text'].strip()
+            return r.json()['candidates'][0]['content']['parts'][0]['text'].strip()[:200]
         return f"Multiple violations ({offense_type})"
     except Exception as e:
-        logger.error(f"Gemini: {e}"); return f"Repeated violations ({offense_type})"
+        logger.error(f"Gemini: {e}"); return fallback
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
-def parse_duration(s: str) -> int:
-    s = s.lower().strip()
-    try:
-        if s.endswith('m'): return int(s[:-1]) * 60
-        if s.endswith('h'): return int(s[:-1]) * 3600
-        if s.endswith('d'): return int(s[:-1]) * 86400
-        if s.endswith('w'): return int(s[:-1]) * 604800
-        return int(s) * 60
-    except ValueError:
-        return 0
-
-
 async def auto_mute_user(chat, user_id, username, count, warnings, max_w, context):
     reason = await generate_mute_reason_with_gemini(count, warnings, "Max warnings")
     until_date = int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp())
@@ -1444,6 +1767,7 @@ async def ban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(f"❌ Error: {e}"); return
     banned_by = message.from_user.id if message.from_user else 0
     await add_ban(chat.id, target_user.id, banned_by, reason, target_username)
+    await log_moderation(chat.id, "ban", actor_id=banned_by, target_id=target_user.id, reason=reason)
     kb = [[InlineKeyboardButton("✅ Unban", callback_data=f"unban_user_{target_user.id}_{chat.id}")]]
     await message.reply_html(
         f"🚫 <b>BANNED</b>\n👤 {target_user.mention_html()}\n"
@@ -1481,7 +1805,7 @@ async def mute_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text("❌ Usage: /mute <username/ID> <duration> <reason>\nDuration: 10m 1h 1d 1w"); return
     target = context.args[0]; duration_str = context.args[1]
     reason = " ".join(context.args[2:]) if len(context.args) > 2 else "No reason"
-    duration_sec = parse_duration(duration_str)
+    duration_sec = security.parse_duration_seconds(duration_str, 0)
     if duration_sec == 0: await message.reply_text("❌ Invalid duration!"); return
     if duration_sec > 366*86400: await message.reply_text("❌ Max 366 days!"); return
     target_user, target_username = None, None
@@ -1511,6 +1835,8 @@ async def mute_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     warnings = await get_user_warnings(chat.id, target_user.id)
     mute_reason = await generate_mute_reason_with_gemini(len(warnings), warnings, f"Manual: {reason}")
     await add_mute(chat.id, target_user.id, muted_by, mute_reason, duration_sec//60, target_username)
+    await log_moderation(chat.id, "mute", actor_id=muted_by, target_id=target_user.id,
+                         reason=reason, metadata={"seconds": duration_sec})
     if duration_sec >= 604800: d = duration_sec//604800; disp = f"{d}w"
     elif duration_sec >= 86400: d = duration_sec//86400; disp = f"{d}d"
     elif duration_sec >= 3600:  h = duration_sec//3600; m=(duration_sec%3600)//60; disp = f"{h}h{m}m" if m else f"{h}h"
@@ -1677,6 +2003,261 @@ async def mute_from_warn_callback_handler(update: Update, context: ContextTypes.
         except BadRequest: pass
     except Exception as e:
         await q.answer(f"❌ Error: {e}", show_alert=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2026 SECURITY COMMANDS
+# ─────────────────────────────────────────────────────────────────────────────
+async def _require_admin(update, context, action="settings") -> bool:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not message or not chat or not user:
+        return False
+    if await has_permission(chat.id, user.id, action, context):
+        return True
+    await message.reply_text("⚠️ Admins only.")
+    return False
+
+
+async def captcha_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not await _require_admin(update, context, "security"):
+        return
+    settings = await get_group_settings(chat.id) or {}
+    arg = (context.args[0].lower() if context.args else "status")
+    if arg in ("on", "off"):
+        await update_setting(chat.id, captcha_enabled=(arg == "on"))
+        await update.effective_message.reply_text(
+            f"🔐 CAPTCHA {'enabled' if arg == 'on' else 'disabled'}.", parse_mode='HTML')
+    elif arg == "mode" and len(context.args) > 1:
+        mode = context.args[1].lower()
+        if mode not in ("button", "math", "text"):
+            await update.effective_message.reply_text("Mode must be: button, math or text.")
+            return
+        await update_setting(chat.id, captcha_mode=mode)
+        await update.effective_message.reply_text(f"🔐 CAPTCHA mode set to <b>{mode}</b>.", parse_mode='HTML')
+    else:
+        await update.effective_message.reply_html(
+            f"🔐 <b>CAPTCHA</b>\nStatus: {'ON' if settings.get('captcha_enabled') else 'OFF'}\n"
+            f"Mode: <b>{esc(settings.get('captcha_mode', 'button'))}</b>\n"
+            f"Timeout: {settings.get('captcha_timeout', 120)}s\n\n"
+            "Usage: <code>/captcha on</code> · <code>/captcha off</code> · "
+            "<code>/captcha mode math</code>")
+
+
+async def antiflood_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not await _require_admin(update, context, "security"):
+        return
+    settings = await get_group_settings(chat.id) or {}
+    args = context.args
+    if args and args[0].lower() in ("on", "off"):
+        await update_setting(chat.id, anti_flood_enabled=(args[0].lower() == "on"))
+        await update.effective_message.reply_text(f"🌊 Anti-flood {args[0].lower()}.")
+        return
+    if len(args) >= 2 and args[0].isdigit() and args[1].isdigit():
+        limit, window = int(args[0]), int(args[1])
+        if not (3 <= limit <= 100 and 3 <= window <= 300):
+            await update.effective_message.reply_text("Limit 3-100, window 3-300 seconds.")
+            return
+        data = {"flood_limit": limit, "flood_window": window, "anti_flood_enabled": True}
+        if len(args) >= 3 and args[2].lower() in ("mute", "kick", "ban"):
+            data["flood_action"] = args[2].lower()
+        await update_setting(chat.id, **data)
+        await update.effective_message.reply_text(
+            f"🌊 Anti-flood: {limit} messages / {window}s → {data.get('flood_action', settings.get('flood_action', 'mute'))}.")
+        return
+    await update.effective_message.reply_html(
+        f"🌊 <b>Anti-flood</b>\nStatus: {'ON' if settings.get('anti_flood_enabled') else 'OFF'}\n"
+        f"Limit: {settings.get('flood_limit', 8)} / {settings.get('flood_window', 10)}s\n"
+        f"Action: {esc(settings.get('flood_action', 'mute'))}\n\n"
+        "Usage: <code>/antiflood on</code> · <code>/antiflood 8 10 mute</code>")
+
+
+async def antiraid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not await _require_admin(update, context, "security"):
+        return
+    settings = await get_group_settings(chat.id) or {}
+    args = context.args
+    if args and args[0].lower() in ("on", "off"):
+        await update_setting(chat.id, anti_raid_enabled=(args[0].lower() == "on"))
+        await update.effective_message.reply_text(f"🚨 Anti-raid {args[0].lower()}.")
+        return
+    if len(args) >= 2 and args[0].isdigit() and args[1].isdigit():
+        threshold, window = int(args[0]), int(args[1])
+        if not (3 <= threshold <= 500 and 10 <= window <= 600):
+            await update.effective_message.reply_text("Threshold 3-500, window 10-600 seconds.")
+            return
+        await update_setting(chat.id, raid_join_threshold=threshold,
+                             raid_window=window, anti_raid_enabled=True)
+        await update.effective_message.reply_text(
+            f"🚨 Anti-raid: {threshold} joins / {window}s → lockdown.")
+        return
+    await update.effective_message.reply_html(
+        f"🚨 <b>Anti-raid</b>\nStatus: {'ON' if settings.get('anti_raid_enabled') else 'OFF'}\n"
+        f"Threshold: {settings.get('raid_join_threshold', 15)} joins / {settings.get('raid_window', 60)}s\n\n"
+        "Usage: <code>/antiraid on</code> · <code>/antiraid 15 60</code>")
+
+
+async def lockdown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not await _require_admin(update, context, "security"):
+        return
+    arg = context.args[0].lower() if context.args else "status"
+    if arg in ("on", "off"):
+        await update_setting(chat.id, lockdown=(arg == "on"))
+        moderation.raid_tracker.reset(chat.id)
+        await log_moderation(chat.id, f"lockdown_{arg}",
+                             actor_id=update.effective_user.id)
+        await update.effective_message.reply_html(
+            f"🚨 <b>Lockdown {'ENABLED' if arg == 'on' else 'disabled'}</b>\n"
+            + ("New joins are temporarily banned." if arg == 'on' else "Normal joins restored."))
+        return
+    settings = await get_group_settings(chat.id) or {}
+    await update.effective_message.reply_html(
+        f"🚨 Lockdown is <b>{'ON' if settings.get('lockdown') else 'OFF'}</b>.\n"
+        f"Usage: <code>/lockdown on</code> or <code>/lockdown off</code>")
+
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not await _require_admin(update, context, "members"):
+        return
+    settings = await get_group_settings(chat.id) or {}
+    try:
+        total = supabase.table('group_members').select("id", count='exact').eq('chat_id', chat.id).execute().count or 0
+        banned = supabase.table('bans').select("id", count='exact').eq('chat_id', chat.id).eq('is_active', True).execute().count or 0
+        warned = supabase.table('warnings').select("id", count='exact').eq('chat_id', chat.id).execute().count or 0
+        top = supabase.table('group_members').select("username,first_name,message_count").eq('chat_id', chat.id).order("message_count", desc=True).limit(5).execute().data or []
+        days = supabase.table('group_stats_daily').select("messages,joins,leaves,spam_deleted").eq('chat_id', chat.id).order("day", desc=True).limit(7).execute().data or []
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Stats unavailable: {e}")
+        return
+    top_lines = "\n".join(
+        f"{i}. {esc(m.get('username') or m.get('first_name') or m['user_id'])} — {m.get('message_count', 0)}"
+        for i, m in enumerate(top, 1)) or "No data yet"
+    week_msgs = sum(int(d.get('messages', 0)) for d in days)
+    week_joins = sum(int(d.get('joins', 0)) for d in days)
+    week_spam = sum(int(d.get('spam_deleted', 0)) for d in days)
+    await update.effective_message.reply_html(
+        f"📊 <b>Group statistics</b>\n\n"
+        f"👥 Tracked members: <b>{total}</b>\n"
+        f"🚫 Active bans: <b>{banned}</b>\n"
+        f"⚠️ Warnings: <b>{warned}</b>\n"
+        f"💬 Messages (7d): <b>{week_msgs}</b>\n"
+        f"📈 Joins (7d): <b>{week_joins}</b>\n"
+        f"🛡️ Spam removed (7d): <b>{week_spam}</b>\n\n"
+        f"<b>Most active</b>\n{top_lines}")
+
+
+async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    settings = await get_group_settings(chat.id) or {}
+    rules = settings.get('rules_text')
+    if not rules:
+        rules = "No rules have been configured yet. Admins: use <code>/setrules</code>."
+    await update.effective_message.reply_html(f"📋 <b>Rules — {esc(chat.title)}</b>\n\n{rules}")
+
+
+async def setrules_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not await _require_admin(update, context, "settings"):
+        return
+    text = update.effective_message.text or ""
+    body = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+    if not body:
+        await update.effective_message.reply_text("Usage: /setrules <rules text>")
+        return
+    await update_setting(chat.id, rules_text=body[:4000])
+    await log_moderation(chat.id, "rules_updated", actor_id=update.effective_user.id)
+    await update.effective_message.reply_text("✅ Rules updated. Members can read them with /rules.")
+
+
+async def logchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not await _require_admin(update, context, "logs"):
+        return
+    args = context.args
+    if not args:
+        settings = await get_group_settings(chat.id) or {}
+        current = settings.get('log_channel_id')
+        await update.effective_message.reply_html(
+            f"📋 Log channel: <code>{current or 'not set'}</code>\n\n"
+            "Usage: <code>/logchannel @mychannel</code> or <code>/logchannel -1001234567890</code> or <code>/logchannel off</code>")
+        return
+    if args[0].lower() in ("off", "none", "0"):
+        await update_setting(chat.id, log_channel_id=None)
+        await update.effective_message.reply_text("📋 Log channel disabled.")
+        return
+    try:
+        target = args[0]
+        target_id = int(target) if target.lstrip("-").isdigit() else target
+        target_chat = await context.bot.get_chat(target_id)
+        await update_setting(chat.id, log_channel_id=target_chat.id)
+        await update.effective_message.reply_text(f"✅ Moderation logs will be sent to {target_chat.title}.")
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Could not use that channel: {e}")
+
+
+async def _domain_command(update, context, table, label, command):
+    chat = update.effective_chat
+    if not await _require_admin(update, context, "filters"):
+        return
+    args = context.args
+    if not args:
+        values = await get_domain_list(chat.id, table)
+        body = "\n".join(f"• <code>{esc(v)}</code>" for v in sorted(values)) or "None"
+        await update.effective_message.reply_html(
+            f"🌐 <b>{label}</b>\n{body}\n\nUsage: <code>/{command} example.com</code> or <code>/{command} remove example.com</code>")
+        return
+    if args[0].lower() == "remove" and len(args) > 1:
+        domain = security.normalize_domain(args[1])
+        if not domain:
+            await update.effective_message.reply_text("❌ Invalid domain.")
+            return
+        await remove_domain(chat.id, table, domain)
+        _domain_cache.pop((chat.id, table), None)
+        await update.effective_message.reply_text(f"✅ Removed {domain}.")
+        return
+    domain = security.normalize_domain(args[0])
+    if not domain:
+        await update.effective_message.reply_text("❌ Invalid domain.")
+        return
+    ok = await add_domain(chat.id, table, domain, update.effective_user.id)
+    _domain_cache.pop((chat.id, table), None)
+    await update.effective_message.reply_text(
+        f"{'✅ Added' if ok else '❌ Could not add'} {domain}.")
+
+
+async def blockdomain_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _domain_command(update, context, 'blocked_domains', 'Blocked domains', 'blockdomain')
+
+
+async def trusteddomain_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _domain_command(update, context, 'trusted_domains', 'Trusted domains', 'trusteddomain')
+
+
+async def ai_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if not await _require_admin(update, context, "security"):
+        return
+    if not GEMINI_API_KEY:
+        await update.effective_message.reply_text(
+            "ℹ️ AI moderation is unavailable: GEMINI_API_KEY is not configured on the server.")
+        return
+    settings = await get_group_settings(chat.id) or {}
+    args = context.args
+    if args and args[0].lower() in ("on", "off"):
+        await update_setting(chat.id, ai_moderation_enabled=(args[0].lower() == "on"))
+        await update.effective_message.reply_text(f"🤖 AI moderation {args[0].lower()}.")
+        return
+    await update.effective_message.reply_html(
+        f"🤖 <b>AI moderation</b>\nStatus: {'ON' if settings.get('ai_moderation_enabled') else 'OFF'}\n"
+        f"Confidence threshold: {settings.get('ai_confidence_threshold', 0.85)}\n\n"
+        "AI flags suspicious messages; it only deletes at ≥95% confidence and "
+        "otherwise asks admins to review. Usage: <code>/ai on</code> · <code>/ai off</code>")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1909,7 +2490,9 @@ async def toggle_autoapprove_handler(update, context): await _toggle(update, con
 # /start — handles deep-link channel_{id} payload
 # ─────────────────────────────────────────────────────────────────────────────
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user         = update.effective_user
+    user = update.effective_user
+    if not user:
+        return
     bot_username = context.bot.username or "GroupPilotBot"
 
     if context.args:
@@ -1989,6 +2572,18 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/forcesub @ch — Require subscription\n"
         "/removeforcesub @ch — Remove requirement\n"
         "/filterdeleted — Kick ghost accounts\n\n"
+        "<b>Security:</b>\n"
+        "/captcha on|off|mode math — New-member verification\n"
+        "/antiflood on — Anti-flood protection\n"
+        "/antiflood 8 10 mute — 8 msgs/10s → mute\n"
+        "/antiraid on — Auto-lockdown on mass joins\n"
+        "/lockdown on|off — Emergency join lockdown\n"
+        "/blockdomain example.com — Block a domain\n"
+        "/trusteddomain example.com — Allow a domain\n"
+        "/ai on|off — Optional AI spam review\n"
+        "/logchannel @channel — Moderation log channel\n"
+        "/setrules text · /rules — Group rules\n"
+        "/stats — Group analytics\n\n"
         "<b>Welcome Variables:</b>\n"
         "<code>{USER_NAME}</code> <code>{USER_ID}</code> "
         "<code>{CHAT_TITLE}</code> <code>{BOT_NAME}</code>\n"
@@ -2375,10 +2970,14 @@ async def send_welcome_message(chat, new_member, context, settings: dict):
                     joined = "\n---\n".join(texts)
                     prompt = (f"Translate to {user_lang}, preserving HTML tags, emojis. "
                               f"Sections by --- → same order by ---:\n{joined}")
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-                    resp = http_requests.post(url, headers={"Content-Type": "application/json"},
-                                              data=json.dumps({"contents": [{"parts": [{"text": prompt}]}],
-                                                               "generationConfig": {"maxOutputTokens": 500}}))
+                    import httpx
+                    async with httpx.AsyncClient(timeout=8) as client:
+                        resp = await client.post(
+                            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                            headers={"x-goog-api-key": GEMINI_API_KEY,
+                                     "Content-Type": "application/json"},
+                            json={"contents": [{"parts": [{"text": prompt}]}],
+                                  "generationConfig": {"maxOutputTokens": 500}})
                     if resp.status_code == 200:
                         parts = resp.json()['candidates'][0]['content']['parts'][0]['text'].split("\n---\n")
                         if len(parts) == len(texts):
@@ -2477,6 +3076,50 @@ async def user_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Clear membership cache for this user
         for k in [k for k in _membership_cache if k[0] == chat.id and k[1] == user.id]:
             del _membership_cache[k]
+        await bump_daily_stat(chat.id, joins=1)
+
+        # ── Lockdown / anti-raid / CAPTCHA gate ───────────────────────────────
+        if settings:
+            if settings.get('lockdown'):
+                try:
+                    await context.bot.ban_chat_member(
+                        chat.id, user.id, until_date=int(time.time()) + 3600)
+                except Exception as e:
+                    logger.error(f"lockdown kick: {e}")
+                await log_moderation(chat.id, "lockdown_blocked", target_id=user.id)
+                return
+
+            if settings.get('anti_raid_enabled'):
+                window = int(settings.get('raid_window', 60) or 60)
+                threshold = int(settings.get('raid_join_threshold', 15) or 15)
+                joins = moderation.raid_tracker.record(chat.id, window)
+                if joins >= threshold:
+                    action = settings.get('raid_action', 'lockdown')
+                    await log_moderation(
+                        chat.id, "anti_raid_activated", target_id=user.id,
+                        reason=f"{joins} joins in {window}s",
+                        metadata={"threshold": threshold, "window": window,
+                                  "action": action})
+                    await alert_admins(
+                        chat,
+                        f"🚨 <b>Anti-raid threshold reached</b>\n{joins} users joined in {window}s.\n"
+                        + ("Lockdown is ON: new joins are temporarily banned.\n"
+                           "An admin can disable it with /lockdown off."
+                           if action == "lockdown" else
+                           "Notify-only mode: no automatic restriction applied."))
+                    if action == "lockdown":
+                        await update_setting(chat.id, lockdown=True)
+                        try:
+                            await context.bot.ban_chat_member(
+                                chat.id, user.id, until_date=int(time.time()) + 3600)
+                        except Exception:
+                            pass
+                        return
+
+            if settings.get('captcha_enabled'):
+                if await start_captcha(chat, user, context, settings):
+                    return
+
         if settings and settings.get('auto_approve', False):
             try:
                 await context.bot.approve_chat_join_request(chat.id, user.id)
@@ -2503,6 +3146,7 @@ async def user_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.info(f"Member {user.id} left/banned from {chat.id}")
         await remove_group_member(chat.id, user.id)
         await decrement_member_count(chat.id)
+        await bump_daily_stat(chat.id, leaves=1)
         for k in [k for k in _membership_cache if k[0] == chat.id and k[1] == user.id]:
             del _membership_cache[k]
 
@@ -2548,6 +3192,228 @@ async def handle_service_messages(update: Update, context: ContextTypes.DEFAULT_
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# CAPTCHA / ANTI-RAID / FLOOD ENFORCEMENT
+# ─────────────────────────────────────────────────────────────────────────────
+MUTED_PERMISSIONS = ChatPermissions(
+    can_send_messages=False, can_send_photos=False, can_send_videos=False,
+    can_send_documents=False, can_send_audios=False, can_send_voice_notes=False,
+    can_send_video_notes=False, can_send_polls=False)
+
+FULL_PERMISSIONS = ChatPermissions(
+    can_send_messages=True, can_send_photos=True, can_send_videos=True,
+    can_send_documents=True, can_send_audios=True, can_send_voice_notes=True,
+    can_send_video_notes=True, can_send_polls=True)
+
+
+async def restrict_member(chat_id, user_id, seconds: int = 0):
+    until = int(time.time()) + seconds if seconds and seconds > 0 else 0
+    await ptb_application.bot.restrict_chat_member(
+        chat_id, user_id, MUTED_PERMISSIONS, until_date=until)
+
+
+async def restore_member(chat_id, user_id):
+    await ptb_application.bot.restrict_chat_member(
+        chat_id, user_id, FULL_PERMISSIONS, until_date=0)
+
+
+async def alert_admins(chat, text: str):
+    """Best-effort alert to group admins via DM plus the chat itself."""
+    try:
+        await chat.send_message(text, parse_mode='HTML')
+    except Exception as e:
+        logger.debug(f"alert chat: {e}")
+    try:
+        admins = await ptb_application.bot.get_chat_administrators(chat.id)
+        for admin in admins:
+            admin_id = admin.user.id
+            if admin_id == chat.id:
+                continue
+            try:
+                await ptb_application.bot.send_message(admin_id, text, parse_mode='HTML')
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _captcha_challenge(chat_id: int, user_id: int, mode: str):
+    """Return (question, answer, keyboard)."""
+    if mode == "math":
+        a, b = 3 + (user_id % 7), 2 + (user_id % 5)
+        answer = str(a + b)
+        options = {answer, str(a + b + 1), str(max(1, a + b - 1)), str(a + b + 3)}
+        buttons = [InlineKeyboardButton(str(o), callback_data=f"cp_{chat_id}_{user_id}_{o}")
+                   for o in sorted(options, key=int)]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        return f"🧮 Solve to verify: <b>{a} + {b} = ?</b>", answer, InlineKeyboardMarkup(rows)
+    if mode == "text":
+        code = hashlib.sha256(f"{chat_id}:{user_id}".encode()).hexdigest()[:6].upper()
+        return (f"🔐 Type this code in the group to verify: <code>{code}</code>"), code, None
+    return ("🔐 Tap the button below to prove you are human.", "ok",
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                "✅ I'm human", callback_data=f"cp_{chat_id}_{user_id}_ok")]]))
+
+
+async def start_captcha(chat, user, context, settings):
+    """Mute the new member and send a challenge. Returns True if started."""
+    mode = settings.get('captcha_mode', 'button')
+    timeout = int(settings.get('captcha_timeout', 120) or 120)
+    try:
+        await restrict_member(chat.id, user.id)
+    except Exception as e:
+        logger.error(f"captcha restrict: {e}")
+        return False
+    question, answer, kb = _captcha_challenge(chat.id, user.id, mode)
+    try:
+        msg = await chat.send_message(
+            f"👋 {user.mention_html()}, welcome to <b>{esc(chat.title)}</b>.\n\n"
+            f"{question}\n\n<i>Verification expires in {timeout}s.</i>",
+            parse_mode='HTML', reply_markup=kb)
+        await create_captcha(chat.id, user.id, answer, msg.message_id, timeout)
+        await log_moderation(chat.id, "captcha_issued", target_id=user.id,
+                             metadata={"mode": mode})
+        return True
+    except Exception as e:
+        logger.error(f"captcha send: {e}")
+        try:
+            await restore_member(chat.id, user.id)
+        except Exception:
+            pass
+        return False
+
+
+async def captcha_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    parts = (q.data or "").split("_")
+    if len(parts) != 4:
+        await q.answer("This verification link is invalid.", show_alert=True)
+        return
+    chat_id = security.safe_int(parts[1], 0) or 0
+    user_id = security.safe_int(parts[2], 0) or 0
+    answer = parts[3]
+    if q.from_user is None or q.from_user.id != user_id:
+        await q.answer("This verification is not for you.", show_alert=True)
+        return
+    session = await get_captcha(chat_id, user_id)
+    if not session or session.get('status') != 'pending':
+        await q.answer("Verification already completed or expired.", show_alert=True)
+        return
+    if datetime.now(timezone.utc) > datetime.fromisoformat(session['expires_at'].replace('Z', '+00:00')):
+        await set_captcha_status(chat_id, user_id, "expired")
+        await q.answer("Verification expired.", show_alert=True)
+        return
+    if answer.lower() != str(session['answer']).lower():
+        attempts = int(session.get('attempts', 0)) + 1
+        try:
+            supabase.table('captcha_sessions').update({"attempts": attempts}).eq('chat_id', chat_id).eq('user_id', user_id).execute()
+        except Exception:
+            pass
+        if attempts >= 3:
+            await set_captcha_status(chat_id, user_id, "failed")
+            try:
+                await context.bot.ban_chat_member(chat_id, user_id, until_date=int(time.time()) + 3600)
+            except Exception:
+                pass
+            await log_moderation(chat_id, "captcha_failed", target_id=user_id,
+                                 metadata={"attempts": attempts})
+            await q.answer("Too many wrong answers. You were removed.", show_alert=True)
+            try:
+                await q.message.delete()
+            except Exception:
+                pass
+        else:
+            await q.answer(f"Wrong answer. {3 - attempts} attempt(s) left.", show_alert=True)
+        return
+
+    await set_captcha_status(chat_id, user_id, "passed")
+    try:
+        await restore_member(chat_id, user_id)
+    except Exception as e:
+        logger.error(f"captcha restore: {e}")
+    await q.answer("✅ Verified! Welcome.", show_alert=True)
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+    settings = await get_group_settings(chat_id)
+    if settings:
+        await send_welcome_message(q.message.chat, q.from_user, context, settings)
+    await log_moderation(chat_id, "captcha_passed", target_id=user_id)
+    await bump_daily_stat(chat_id, joins=0)
+
+
+async def captcha_text_check(message, settings, context) -> bool:
+    """Handle text-mode CAPTCHA. Returns True when the message was consumed."""
+    if not settings.get('captcha_enabled') or settings.get('captcha_mode') != 'text':
+        return False
+    if not message.from_user or not message.text:
+        return False
+    session = await get_captcha(message.chat.id, message.from_user.id)
+    if not session or session.get('status') != 'pending':
+        return False
+    if datetime.now(timezone.utc) > datetime.fromisoformat(session['expires_at'].replace('Z', '+00:00')):
+        await set_captcha_status(message.chat.id, message.from_user.id, "expired")
+        return False
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    if message.text.strip().upper() == str(session['answer']).upper():
+        await set_captcha_status(message.chat.id, message.from_user.id, "passed")
+        try:
+            await restore_member(message.chat.id, message.from_user.id)
+        except Exception:
+            pass
+        await message.chat.send_message(
+            f"✅ {message.from_user.mention_html()} verified. Welcome!", parse_mode='HTML')
+        await send_welcome_message(message.chat, message.from_user, context, settings)
+        await log_moderation(message.chat.id, "captcha_passed", target_id=message.from_user.id)
+    else:
+        await message.chat.send_message(
+            f"❌ {message.from_user.mention_html()} wrong code. Try again.", parse_mode='HTML')
+    return True
+
+
+async def enforce_flood(chat, message, user, settings) -> bool:
+    """Return True when the message was handled as flooding."""
+    if not settings.get('anti_flood_enabled'):
+        return False
+    count, repeated = moderation.flood_tracker.hit(
+        chat.id, user.id, message.text or message.caption or "",
+        int(settings.get('flood_limit', 8) or 8),
+        int(settings.get('flood_window', 10) or 10))
+    limit = int(settings.get('flood_limit', 8) or 8)
+    if count < limit and not repeated:
+        return False
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    moderation.flood_tracker.clear(chat.id, user.id)
+    action = settings.get('flood_action', 'mute')
+    minutes = int(settings.get('flood_mute_minutes', 10) or 10)
+    try:
+        if action == 'ban':
+            await ptb_application.bot.ban_chat_member(chat.id, user.id)
+        elif action == 'kick':
+            await ptb_application.bot.ban_chat_member(chat.id, user.id, until_date=int(time.time()) + 60)
+        else:
+            await restrict_member(chat.id, user.id, minutes * 60)
+            await add_mute(chat.id, user.id, 0, "Anti-flood", minutes, user.username)
+    except Exception as e:
+        logger.error(f"flood action: {e}")
+    await chat.send_message(
+        f"🌊 <b>Anti-flood</b>\n{user.mention_html()} sent {count} messages in "
+        f"{settings.get('flood_window', 10)}s. Action: <b>{esc(action)}</b>.",
+        parse_mode='HTML')
+    await log_moderation(chat.id, "anti_flood", target_id=user.id,
+                         reason=f"{count} messages / {settings.get('flood_window', 10)}s",
+                         metadata={"action": action})
+    await bump_daily_stat(chat.id, spam=1)
+    return True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # MESSAGE CHECK (group moderation)
 # ─────────────────────────────────────────────────────────────────────────────
 async def send_warning_with_count(chat, user_id, username, reason, context, offense_type="general"):
@@ -2558,6 +3424,8 @@ async def send_warning_with_count(chat, user_id, username, reason, context, offe
     if offense_type == "banned_word":
         await chat.send_message(f"⚠️ {user_mention}, your message was hidden (banned word)."); return
     await add_warning(chat.id, user_id, 0, reason, username)
+    await log_moderation(chat.id, "warning", target_id=user_id, reason=reason,
+                         metadata={"source": offense_type})
     warning_count = len(warnings) + 1
     warn_msg = (f"⚠️ <b>WARNING #{warning_count}/{max_warnings}</b>\n"
                 f"👤 {user_mention}\n📝 Reason: {reason}")
@@ -2594,6 +3462,29 @@ def contains_link_in_caption(caption: str, caption_entities: list) -> bool:
     return False
 
 
+async def delete_group_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Keep group chats clean: remove bot commands once they are dispatched.
+
+    Runs in handler group -1, so the command message is deleted before the
+    command handler replies; the update object still carries the text. When
+    the bot lacks Delete Messages rights the delete fails quietly and the
+    command still works.
+    """
+    message = getattr(update, "message", None)
+    if not message or not message.text or not message.text.startswith("/"):
+        return
+    chat = message.chat
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    settings = await get_group_settings(chat.id)
+    if settings and settings.get("delete_commands", True) is False:
+        return
+    try:
+        await message.delete()
+    except Exception as e:
+        logger.debug(f"command cleanup: {e}")
+
+
 async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     if not message: return
@@ -2601,6 +3492,40 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.type not in [ChatType.GROUP, ChatType.SUPERGROUP]: return
     settings = await get_group_settings(chat.id)
     if not settings: return
+
+    # ── Channel senders ──────────────────────────────────────────────────────
+    # A channel that is not an administrator of this group may never post here.
+    # This runs before the admin exemption because ``sender_chat`` alone is not
+    # proof of an admin: it is attacker-influenceable update data.
+    if is_channel_sender(message) and not await channel_sender_is_group_admin(message, chat, context):
+        try:
+            await message.delete()
+        except Exception as e:
+            logger.debug(f"channel sender delete: {e}")
+        await log_moderation(chat.id, "channel_message_blocked",
+                             target_id=sender_channel_id(message),
+                             reason="channel is not a group admin")
+        await bump_daily_stat(chat.id, spam=1)
+        return
+
+    # ── Forwards ─────────────────────────────────────────────────────────────
+    # Block forwarded content from everyone, admins included. The linked
+    # channel's automatic forwards are legitimate and stay. Bots cannot stop
+    # members forwarding *out* of a group: that needs Telegram's native
+    # "Restrict saving content" toggle in Group Info > Group Type.
+    if (settings.get('block_forwards', True)
+            and is_forwarded_message(message)
+            and not getattr(message, "is_automatic_forward", False)):
+        try:
+            await message.delete()
+        except Exception as e:
+            logger.debug(f"forward delete: {e}")
+        await log_moderation(
+            chat.id, "forward_blocked",
+            target_id=message.from_user.id if message.from_user else sender_channel_id(message),
+            reason="forwarded message")
+        await bump_daily_stat(chat.id, spam=1)
+        return
 
     # Exempt check
     is_admin_or_exempt = False
@@ -2629,8 +3554,36 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception: pass
         return
 
+    # Text-mode CAPTCHA consumes the verification message before moderation.
+    try:
+        if await captcha_text_check(message, settings, context):
+            return
+    except Exception as e:
+        logger.error(f"captcha_text_check: {e}")
+
     await upsert_user(user_id, user.username, user.first_name, getattr(user, 'last_name', None))
     await upsert_group_member(chat.id, user_id, user.username, user.first_name)
+
+    # Unverified members may not chat until they solve the CAPTCHA.
+    if settings.get('captcha_enabled'):
+        session = await get_captcha(chat.id, user_id)
+        if session and session.get('status') == 'pending':
+            if settings.get('captcha_mode') != 'text':
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+                try:
+                    await chat.send_message(
+                        f"🔐 {user.mention_html()} please complete verification above first.",
+                        parse_mode='HTML')
+                except Exception:
+                    pass
+            return
+
+    # Anti-flood (sliding window, per user per group).
+    if await enforce_flood(chat, message, user, settings):
+        return
 
     # Force subscribe
     not_joined = await check_force_sub(chat.id, user_id, context)
@@ -2677,12 +3630,35 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e: logger.error(f"Photo caption link: {e}")
             return
 
-    if not message.text: return
+    msg_text = message.text or message.caption or ""
+    entities = message.entities or message.caption_entities or []
 
-    # Word count
-    max_wc = settings.get('max_word_count', 0)
+    # ── Content locks ────────────────────────────────────────────────────────
+    blocked_kind = None
+    if settings.get('block_gifs') and message.animation:
+        blocked_kind = "GIFs"
+    elif settings.get('block_documents') and message.document:
+        blocked_kind = "documents"
+    elif settings.get('block_media') and (message.photo or message.video or
+                                          message.video_note or message.audio):
+        blocked_kind = "media"
+    if blocked_kind:
+        try:
+            await message.delete()
+            await log_moderation(chat.id, "content_blocked", target_id=user_id,
+                                 metadata={"kind": blocked_kind}, reason=blocked_kind)
+            await bump_daily_stat(chat.id, spam=1)
+        except Exception as e:
+            logger.error(f"content lock: {e}")
+        return
+
+    if not msg_text:
+        return
+
+    # ── Word count ───────────────────────────────────────────────────────────
+    max_wc = settings.get('max_word_count', 0) or 0
     if max_wc > 0:
-        wc = len(message.text.split())
+        wc = len(msg_text.split())
         if wc > max_wc:
             try:
                 await message.delete()
@@ -2691,7 +3667,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e: logger.error(f"Word count: {e}")
             return
 
-    # Promotions
+    # ── Promotions (legacy toggle) ───────────────────────────────────────────
     if settings.get('delete_promotions', False):
         reason = None
         if is_forwarded_or_channel_message(message): reason = "forwarded or channel message"
@@ -2700,7 +3676,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             ep = (r'[\U0001F000-\U0001FFFF]|[\U00002600-\U000027BF]|[\U0001F600-\U0001F64F]'
                   r'|[\U0001F300-\U0001F5FF]|[\U0001F680-\U0001F6FF]|[\u200d\u2600-\u26FF\u2700-\u27BF]')
-            ems = re.findall(ep, message.text); tl = len(message.text)
+            ems = re.findall(ep, msg_text); tl = len(msg_text or "") or 1
             if len(ems) > 15 or (tl > 10 and len(ems)/tl > 0.4): reason = "too many emojis"
         if reason:
             try:
@@ -2710,29 +3686,110 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e: logger.error(f"Promo: {e}")
             return
 
-    # Links
-    if settings.get('delete_links', False):
-        has_link = bool(re.search(r'(https?://\S+|www\.\S+|t\.me/\S+)', message.text))
-        if not has_link and message.entities:
-            for ent in message.entities:
-                if ent.type in [MessageEntity.URL, MessageEntity.TEXT_LINK]:
-                    has_link = True; break
-        if has_link:
+    # ── Domain policy + heuristics ───────────────────────────────────────────
+    blocked_domains, trusted_domains = await get_domain_policy(chat.id)
+    urls = security.extract_urls(msg_text)
+    for entity in entities:
+        if entity.type == MessageEntity.TEXT_LINK and getattr(entity, 'url', None):
+            urls.append(entity.url)
+        elif entity.type == MessageEntity.URL:
+            urls.append(msg_text[entity.offset:entity.offset + entity.length])
+    domains = [d for d in (security.domain_from_url(u) for u in urls) if d]
+
+    if blocked_domains:
+        hit = next((d for d in domains if d in blocked_domains or
+                    any(d.endswith("." + b) for b in blocked_domains)), None)
+        if hit:
             try:
                 await message.delete()
-                await send_warning_with_count(chat, user_id, username, "Links not allowed", context, "link")
-            except Exception as e: logger.error(f"Link: {e}")
+                await send_warning_with_count(chat, user_id, username,
+                                              f"Blocked domain: {hit}", context, "blocked_domain")
+                await log_moderation(chat.id, "blocked_domain", target_id=user_id, reason=hit)
+                await bump_daily_stat(chat.id, spam=1)
+            except Exception as e:
+                logger.error(f"blocked domain: {e}")
             return
 
-    # Banned words
+    # Traditional link lock, with trusted-domain exemptions.
+    if settings.get('delete_links', False) and urls:
+        untrusted = [u for u in urls if (security.domain_from_url(u) or "") not in trusted_domains]
+        if untrusted:
+            try:
+                await message.delete()
+                await send_warning_with_count(chat, user_id, username,
+                                              "Links are not allowed", context, "link")
+                await bump_daily_stat(chat.id, spam=1)
+            except Exception as e:
+                logger.error(f"Link: {e}")
+            return
+
+    # ── Rule-based spam score ────────────────────────────────────────────────
+    forwarded = is_forwarded_or_channel_message(message)
+    score, reasons = moderation.score_spam(msg_text, trusted_domains, blocked_domains, forwarded)
+    if score >= 0.75:
+        try:
+            await message.delete()
+            await send_warning_with_count(chat, user_id, username,
+                                          "suspected spam (" + "; ".join(reasons[:2]) + ")",
+                                          context, "spam")
+            await log_moderation(chat.id, "spam_deleted", target_id=user_id,
+                                 reason="; ".join(reasons), metadata={"score": score})
+            await bump_daily_stat(chat.id, spam=1)
+        except Exception as e:
+            logger.error(f"spam score: {e}")
+        return
+    if score >= 0.45:
+        await log_moderation(chat.id, "spam_review", target_id=user_id,
+                             reason="; ".join(reasons), metadata={"score": score})
+
+    # ── Optional AI review (never auto-punishes on low confidence) ───────────
+    if settings.get('ai_moderation_enabled') and GEMINI_API_KEY and (urls or score >= 0.3):
+        verdict = await moderation.ai_classify(msg_text, GEMINI_API_KEY)
+        if verdict and verdict['spam']:
+            threshold = float(settings.get('ai_confidence_threshold', 0.85) or 0.85)
+            if verdict['confidence'] >= max(threshold, 0.95):
+                try:
+                    await message.delete()
+                    await send_warning_with_count(chat, user_id, username,
+                                                  f"AI detected {verdict['category']}", context, "ai_spam")
+                    await log_moderation(chat.id, "ai_spam_deleted", target_id=user_id,
+                                         reason=verdict['reason'], metadata=verdict)
+                    await bump_daily_stat(chat.id, spam=1)
+                    return
+                except Exception as e:
+                    logger.error(f"AI delete: {e}")
+            elif verdict['confidence'] >= threshold:
+                await log_moderation(chat.id, "ai_spam_review", target_id=user_id,
+                                     reason=verdict['reason'], metadata=verdict)
+                await alert_admins(
+                    chat, f"🤖 <b>AI review needed</b>\nUser: {user.mention_html()}\n"
+                          f"Category: {esc(verdict['category'])}\nConfidence: {verdict['confidence']:.0%}\n"
+                          f"<i>Not deleted automatically.</i>")
+
+    # ── Automations (keyword replies) ────────────────────────────────────────
+    if len(msg_text) <= 300:
+        try:
+            automation = await get_enabled_automation(chat.id, msg_text.strip().lower())
+            if automation:
+                reply_text, reply_buttons = parse_welcome_template(
+                    automation.get('response') or '', context.bot.username or 'Bot',
+                    user.first_name or 'Member', user_id, chat.title)
+                await message.reply_html(
+                    reply_text, reply_markup=build_inline_keyboard(reply_buttons) if reply_buttons else None)
+        except Exception as e:
+            logger.error(f"automation: {e}")
+
+    # ── Banned words ─────────────────────────────────────────────────────────
     banned_words = await get_banned_words(chat.id)
     if banned_words:
-        msg_lower = message.text.lower()
+        msg_lower = msg_text.lower()
         for word in banned_words:
             if re.search(r'\b' + re.escape(word) + r'\b', msg_lower):
                 try:
                     await message.delete()
                     await send_warning_with_count(chat, user_id, username, "banned word", context, "banned_word")
+                    await log_moderation(chat.id, "banned_word", target_id=user_id, reason=word)
+                    await bump_daily_stat(chat.id, spam=1)
                 except Exception as e: logger.error(f"Banned word: {e}")
                 return
 
@@ -2740,7 +3797,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ─────────────────────────────────────────────────────────────────────────────
 # CALLBACK ROUTER
 # ─────────────────────────────────────────────────────────────────────────────
-async def callback_query_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def _route_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q    = update.callback_query
     data = q.data
 
@@ -2811,6 +3868,70 @@ async def callback_query_router(update: Update, context: ContextTypes.DEFAULT_TY
         except Exception: pass
 
 
+# Callback prefixes that mutate group configuration and therefore need a
+# verified administrator (Telegram admin or delegated GroupPilot role).
+_GROUP_ADMIN_CALLBACKS = (
+    "group_settings_", "set_welcome_", "add_word_", "remove_word_",
+    "set_timer_", "set_word_limit_", "toggle_promo_", "toggle_links_",
+    "toggle_joindel_", "toggle_sticker_", "toggle_autoapprove_",
+    "set_max_warnings_", "toggle_captcha_", "toggle_flood_", "toggle_raid_",
+    "toggle_ai_",
+)
+
+
+async def _authorize_group_callback(data: str, q, context) -> bool:
+    chat_id = _cid(data)
+    if not chat_id or not q.from_user:
+        return False
+    if await has_permission(chat_id, q.from_user.id, "settings", context):
+        return True
+    settings = await get_group_settings(chat_id)
+    return bool(settings and settings.get('added_by') == q.from_user.id)
+
+
+async def _authorize_channel_callback(data: str, q, context) -> bool:
+    if data.startswith(("ch_approve_", "ch_reject_")):
+        parts = data.split("_")
+        channel_id = security.safe_int(parts[2], 0) if len(parts) > 2 else 0
+    else:
+        channel_id = _cid(data)
+    if not channel_id or not q.from_user:
+        return False
+    if await is_user_admin(channel_id, q.from_user.id, context):
+        return True
+    settings = await get_channel_settings(channel_id)
+    return bool(settings and settings.get('added_by') == q.from_user.id)
+
+
+async def callback_query_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Authorisation gate for every inline button, then dispatch."""
+    q = update.callback_query
+    if not q or not q.data:
+        return
+    data = q.data
+    try:
+        if data.startswith("cp_"):
+            await captcha_callback(update, context)
+            return
+
+        if data.startswith("ch_"):
+            if not await _authorize_channel_callback(data, q, context):
+                await q.answer("❌ Channel admins only.", show_alert=True)
+                return
+        elif data.startswith(_GROUP_ADMIN_CALLBACKS):
+            if not await _authorize_group_callback(data, q, context):
+                await q.answer("❌ Group admins only.", show_alert=True)
+                return
+
+        await _route_callback(update, context)
+    except Exception as e:
+        logger.error(f"callback router ({data[:48]}): {e}")
+        try:
+            await q.answer("⚠️ This action expired. Please reopen the menu.", show_alert=True)
+        except Exception:
+            pass
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # FASTAPI / WEBHOOK SETUP
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2818,6 +3939,10 @@ async def callback_query_router(update: Update, context: ContextTypes.DEFAULT_TY
 async def startup_event():
     global ptb_application
     if ptb_application is not None: return
+    if not TELEGRAM_BOT_TOKEN:
+        logger.error("TELEGRAM_BOT_TOKEN is not set — bot handlers are disabled "
+                     "(the web app and health endpoint remain available).")
+        return
     ptb_application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
     gf = filters.ChatType.GROUP | filters.ChatType.SUPERGROUP
@@ -2847,6 +3972,18 @@ async def startup_event():
     ptb_application.add_handler(CommandHandler("filterdeleted",  filter_deleted_command, gf))
     ptb_application.add_handler(CommandHandler("setwelcome",     setwelcome_command,     gf))
     ptb_application.add_handler(CommandHandler("clearwelcome",   clearwelcome_command,   gf))
+    # 2026 security commands
+    ptb_application.add_handler(CommandHandler("captcha",        captcha_command,        gf))
+    ptb_application.add_handler(CommandHandler("antiflood",      antiflood_command,      gf))
+    ptb_application.add_handler(CommandHandler("antiraid",       antiraid_command,       gf))
+    ptb_application.add_handler(CommandHandler("lockdown",       lockdown_command,       gf))
+    ptb_application.add_handler(CommandHandler("stats",          stats_command,          gf))
+    ptb_application.add_handler(CommandHandler("rules",          rules_command,          gf))
+    ptb_application.add_handler(CommandHandler("setrules",       setrules_command,       gf))
+    ptb_application.add_handler(CommandHandler("logchannel",     logchannel_command,     gf))
+    ptb_application.add_handler(CommandHandler("blockdomain",    blockdomain_command,    gf))
+    ptb_application.add_handler(CommandHandler("trusteddomain",  trusteddomain_command,  gf))
+    ptb_application.add_handler(CommandHandler("ai",             ai_command,             gf))
 
     # Callbacks
     ptb_application.add_handler(CallbackQueryHandler(callback_query_router))
@@ -2873,21 +4010,34 @@ async def startup_event():
         (filters.StatusUpdate.NEW_CHAT_MEMBERS | filters.StatusUpdate.LEFT_CHAT_MEMBER) & gf,
         handle_service_messages))
 
+    # Command hygiene: delete commands after dispatch (runs before commands)
+    ptb_application.add_handler(
+        MessageHandler(filters.COMMAND & gf, delete_group_command), group=-1)
+
     # Group message moderation
     ptb_application.add_handler(MessageHandler(filters.PHOTO       & gf, check_message))
     ptb_application.add_handler(MessageHandler(filters.Sticker.ALL & gf, check_message))
     ptb_application.add_handler(MessageHandler(filters.TEXT        & gf, check_message))
 
-    await ptb_application.initialize()
-    await ptb_application.start()
+    try:
+        await ptb_application.initialize()
+        await ptb_application.start()
+    except Exception as e:
+        # A revoked/invalid token must not take the whole web service down:
+        # health checks, the dashboard and the API should still be reachable.
+        logger.error(f"Telegram initialisation failed; bot handlers disabled: {e}")
+        ptb_application = None
+        return
 
     if WEBHOOK_URL:
         try:
             await ptb_application.bot.set_webhook(
                 url=WEBHOOK_URL,
+                secret_token=WEBHOOK_SECRET,
                 allowed_updates=["message","edited_message","callback_query",
-                                  "my_chat_member","chat_member","chat_join_request"])
-            logger.info(f"Webhook set → {WEBHOOK_URL}")
+                                  "my_chat_member","chat_member","chat_join_request",
+                                  "message_reaction"])
+            logger.info(f"Webhook set → {WEBHOOK_URL} (secret token enforced)")
         except RetryAfter as e:
             logger.warning(f"Rate limited: {e}")
         except Exception as e:
@@ -2895,30 +4045,103 @@ async def startup_event():
     else:
         logger.error("WEBHOOK_URL not set!")
 
+    try:
+        await ptb_application.bot.set_my_commands([
+            ("start", "Open the main menu"),
+            ("help", "Command reference"),
+            ("admin", "Moderation keyboard"),
+            ("warn", "Warn a member"),
+            ("mute", "Mute a member"),
+            ("ban", "Ban a member"),
+            ("captcha", "CAPTCHA on/off"),
+            ("antiflood", "Anti-flood settings"),
+            ("antiraid", "Anti-raid settings"),
+            ("lockdown", "Emergency lockdown on/off"),
+            ("stats", "Group statistics"),
+            ("rules", "Show group rules"),
+            ("report", "Report a member"),
+        ])
+    except Exception as e:
+        logger.debug(f"set_my_commands: {e}")
+
 
 @app.post("/webhook/webhook")
 async def telegram_webhook(request: Request):
+    """Telegram update ingress.
+
+    Requests must carry the secret token configured via setWebhook. Without
+    this check anyone who learns the URL can forge updates and trigger
+    moderation actions.
+    """
+    supplied = request.headers.get("x-telegram-bot-api-secret-token")
+    if not security.verify_webhook_secret(supplied, WEBHOOK_SECRET):
+        logger.warning("Rejected webhook request with a missing/invalid secret token")
+        return Response(status_code=403)
     try:
-        data   = await request.json()
-        update = Update.de_json(data, ptb_application.bot)
-        await ptb_application.process_update(update)
+        application = await ensure_application()
+        if application is None:
+            logger.error("Webhook received but the bot is not configured")
+            return Response(status_code=503)
+        data = await request.json()
+        update = Update.de_json(data, application.bot)
+        if update is None:
+            return Response(status_code=400)
+        if _seen_update(getattr(update, 'update_id', None)):
+            logger.info(f"Duplicate update {update.update_id} ignored")
+            return Response(status_code=200)
+        try:
+            await application.process_update(update)
+        except Exception as e:
+            # Handler errors must not make Telegram replay the same update.
+            logger.exception(f"Update {getattr(update, 'update_id', '?')} failed: {e}")
         return Response(status_code=200)
+    except json.JSONDecodeError:
+        return Response(status_code=400)
     except Exception as e:
         logger.error(f"Webhook error: {e}")
         return Response(status_code=500)
 
 
 @app.api_route("/", methods=["GET", "POST"])
-async def health_check():
+async def health_check(request: Request):
+    # Browsers get the dashboard; monitoring agents get JSON.
+    if "text/html" in (request.headers.get("accept") or ""):
+        index_path = os.path.join(BASE_DIR, "index.html")
+        if os.path.exists(index_path):
+            from fastapi.responses import FileResponse
+            return FileResponse(index_path)
     return {"status": "ok", "bot": "GroupPilot"}
+
+
+# Local/non-Vercel page serving. Vercel serves these as static files; these
+# routes make `uvicorn main:app` a complete, self-contained preview server.
+try:
+    from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
+
+    app.mount("/assets", StaticFiles(directory=os.path.join(BASE_DIR, "assets")), name="assets")
+
+    @app.get("/{page_name}.html")
+    async def ui_page(page_name: str):
+        if page_name not in _UI_PAGES:
+            return Response(status_code=404)
+        return FileResponse(os.path.join(BASE_DIR, f"{page_name}.html"))
+
+except Exception as _static_error:  # static assets are optional at runtime
+    logger.warning(f"Static UI mount skipped: {_static_error}")
 
 
 @app.post("/api/approve-join")
 async def approve_join_api(request: Request):
+    if not _service_request_ok(request):
+        return Response(status_code=403)
     try:
+        application = await ensure_application()
         d = await request.json()
-        await ptb_application.bot.approve_chat_join_request(int(d["chat_id"]), int(d["user_id"]))
-        supabase.table("join_requests").update({"status": "approved"}).eq("chat_id", d["chat_id"]).eq("user_id", d["user_id"]).execute()
+        chat_id, user_id = int(d["chat_id"]), int(d["user_id"])
+        await application.bot.approve_chat_join_request(chat_id, user_id)
+        supabase.table("join_requests").update({"status": "approved"}).eq("chat_id", chat_id).eq("user_id", user_id).execute()
+        await log_moderation(chat_id, "join_approved", actor_id=0, target_id=user_id)
         return {"status": "ok"}
     except Exception as e:
         return {"status": "error", "detail": str(e)}
@@ -2926,10 +4149,15 @@ async def approve_join_api(request: Request):
 
 @app.post("/api/reject-join")
 async def reject_join_api(request: Request):
+    if not _service_request_ok(request):
+        return Response(status_code=403)
     try:
+        application = await ensure_application()
         d = await request.json()
-        await ptb_application.bot.decline_chat_join_request(int(d["chat_id"]), int(d["user_id"]))
-        supabase.table("join_requests").update({"status": "rejected"}).eq("chat_id", d["chat_id"]).eq("user_id", d["user_id"]).execute()
+        chat_id, user_id = int(d["chat_id"]), int(d["user_id"])
+        await application.bot.decline_chat_join_request(chat_id, user_id)
+        supabase.table("join_requests").update({"status": "rejected"}).eq("chat_id", chat_id).eq("user_id", user_id).execute()
+        await log_moderation(chat_id, "join_rejected", actor_id=0, target_id=user_id)
         return {"status": "ok"}
     except Exception as e:
         return {"status": "error", "detail": str(e)}
@@ -2939,19 +4167,59 @@ async def reject_join_api(request: Request):
 # CRON — /run-cleanup  (message deletion + mute expiry + SCHEDULED POSTS)
 # ─────────────────────────────────────────────────────────────────────────────
 @app.get("/run-cleanup")
-async def run_cleanup_job():
-    if ptb_application is None: await startup_event()
+async def run_cleanup_job(request: Request):
+    if not _service_request_ok(request):
+        return Response(status_code=403)
+    application = await ensure_application()
+    if application is None:
+        return {"status": "disabled", "detail": "TELEGRAM_BOT_TOKEN is not configured"}
     deleted_count = 0; unmuted_count = 0; posts_sent = 0
+    captcha_expired = 0; lockdowns_lifted = 0
 
     # 1. Expire mutes
-    try: unmuted_count = await cleanup_expired_mutes(ptb_application.bot)
+    try: unmuted_count = await cleanup_expired_mutes(application.bot)
     except Exception as e: logger.error(f"Mute cleanup: {e}")
+
+    # 1b. Expire unverified CAPTCHA sessions
+    try:
+        for session in await get_expired_captchas():
+            chat_id, user_id = session['chat_id'], session['user_id']
+            settings = await get_group_settings(chat_id)
+            try:
+                if settings and settings.get('captcha_kick', True):
+                    await application.bot.ban_chat_member(
+                        chat_id, user_id, until_date=int(time.time()) + 3600)
+                else:
+                    await restore_member(chat_id, user_id)
+            except Exception as e:
+                logger.error(f"captcha expiry action: {e}")
+            await set_captcha_status(chat_id, user_id, "expired")
+            await log_moderation(chat_id, "captcha_expired", target_id=user_id)
+            captcha_expired += 1
+    except Exception as e:
+        logger.error(f"captcha cleanup: {e}")
+
+    # 1c. Lift automatic lockdowns after one hour
+    try:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
+        rows = supabase.table('groups').select("chat_id,updated_at").eq('lockdown', True).execute().data or []
+        for row in rows:
+            try:
+                updated = datetime.fromisoformat(row['updated_at'].replace('Z', '+00:00'))
+            except Exception:
+                updated = cutoff
+            if updated < cutoff:
+                await update_setting(row['chat_id'], lockdown=False)
+                await log_moderation(row['chat_id'], "lockdown_lifted", reason="automatic after 1h")
+                lockdowns_lifted += 1
+    except Exception as e:
+        logger.error(f"lockdown cleanup: {e}")
 
     # 2. Delete scheduled messages
     try:
         for item in (await get_due_deletions()):
             try:
-                await ptb_application.bot.delete_message(chat_id=item['chat_id'], message_id=item['message_id'])
+                await application.bot.delete_message(chat_id=item['chat_id'], message_id=item['message_id'])
                 deleted_count += 1
             except Exception as e: logger.error(f"Delete msg {item['message_id']}: {e}")
             await remove_pending_deletion(item['id'])
@@ -2969,11 +4237,11 @@ async def run_cleanup_job():
                 tg_pm = post.get('parse_mode') or None  # empty string → None
                 photo = post.get('photo_file_id')
                 if photo:
-                    await ptb_application.bot.send_photo(
+                    await application.bot.send_photo(
                         chat_id=post['channel_id'], photo=photo,
                         caption=post['content'] or None, parse_mode=tg_pm, reply_markup=rm)
                 else:
-                    await ptb_application.bot.send_message(
+                    await application.bot.send_message(
                         chat_id=post['channel_id'], text=post['content'],
                         parse_mode=tg_pm, reply_markup=rm)
                 await mark_scheduled_post_sent(post['id'])
@@ -2983,7 +4251,8 @@ async def run_cleanup_job():
     except Exception as e: logger.error(f"Scheduled posts: {e}")
 
     return {"status": "ok", "deleted_count": deleted_count,
-            "unmuted_count": unmuted_count, "posts_sent": posts_sent}
+            "unmuted_count": unmuted_count, "posts_sent": posts_sent,
+            "captcha_expired": captcha_expired, "lockdowns_lifted": lockdowns_lifted}
 
 
 async def delete_group_and_words(chat_id: int):
@@ -2994,13 +4263,15 @@ async def delete_group_and_words(chat_id: int):
 
 
 @app.get("/run-group-cleanup")
-async def run_group_cleanup():
-    if ptb_application is None: await startup_event()
+async def run_group_cleanup(request: Request):
+    if not _service_request_ok(request):
+        return Response(status_code=403)
+    application = await ensure_application()
     try: groups = [g['chat_id'] for g in supabase.table('groups').select('chat_id').execute().data]
     except Exception as e: logger.error(f"run_group_cleanup: {e}"); return {"status": "error"}
     removed = []
     for chat_id in groups:
-        try: await ptb_application.bot.get_chat(chat_id)
+        try: await application.bot.get_chat(chat_id)
         except Forbidden:
             await delete_group_and_words(chat_id); removed.append(chat_id)
         except BadRequest as e:
