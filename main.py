@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 
 import security
 import moderation
+import ai
 from dashboard_api import router as dashboard_router
 
 load_dotenv()
@@ -82,7 +83,7 @@ async def security_headers(request: Request, call_next):
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _UI_PAGES = {
-    "index", "home", "groups", "group-settings", "moderation",
+    "index", "home", "groups", "group-settings", "channels", "moderation",
     "reports", "join-requests", "profile", "admin",
 }
 
@@ -805,6 +806,23 @@ def esc(value) -> str:
     return security.escape_html(value)
 
 
+async def send_long_message(message, text: str, parse_mode: str = "HTML") -> int:
+    """Send a complete AI answer, split safely across Telegram's 4096 limit.
+
+    Tries formatted HTML first and falls back to plain text for a single chunk
+    if the model produced markup Telegram rejects, so the tail is never lost.
+    """
+    chunks = ai.split_for_telegram(text)
+    sent = 0
+    for chunk in chunks:
+        try:
+            await message.reply_text(chunk, parse_mode=parse_mode)
+        except BadRequest:
+            await message.reply_text(chunk)
+        sent += 1
+    return sent
+
+
 async def log_moderation(chat_id, action, actor_id=0, target_id=None, reason=None, metadata=None):
     """Persist an audit record and mirror it to the group's log channel."""
     payload = {
@@ -986,25 +1004,29 @@ async def get_enabled_automation(chat_id, trigger):
 # GEMINI
 # ─────────────────────────────────────────────────────────────────────────────
 async def generate_mute_reason_with_gemini(warning_count, recent_warnings, offense_type) -> str:
+    """A finished, pasteable mute reason from the current Gemini model."""
     fallback = f"Repeated violations ({offense_type})"
     if not GEMINI_API_KEY:
         return fallback
     try:
-        import httpx
-        ws = "\n".join(f"- {w['reason']}" for w in (recent_warnings or [])[-5:]) or "None"
-        prompt = (f"Generate a concise professional mute reason (2-3 sentences) for Telegram moderation.\n"
-                  f"Warning count: {warning_count}\nOffense: {offense_type}\nRecent: {ws}\nUnder 150 chars.")
-        async with httpx.AsyncClient(timeout=5) as client:
-            r = await client.post(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-                json={"contents": [{"parts": [{"text": prompt}]}],
-                      "generationConfig": {"maxOutputTokens": 100}})
-        if r.status_code == 200:
-            return r.json()['candidates'][0]['content']['parts'][0]['text'].strip()[:200]
-        return f"Multiple violations ({offense_type})"
+        ws = "\n".join(f"- {w.get('reason') or 'no reason recorded'}"
+                        for w in (recent_warnings or [])[-5:]) or "None"
+        prompt = (
+            f"Write the mute reason a Telegram group administrator will see.\n"
+            f"Warning count: {warning_count}\nOffense: {offense_type}\n"
+            f"Recent warnings:\n{ws}\n\n"
+            "Write 1-2 complete sentences, plain text, under 220 characters. "
+            "No quotes, no markdown, no trailing ellipsis. Do not stop mid-sentence."
+        )
+        answer = await ai.generate(
+            GEMINI_API_KEY, prompt, system=None,
+            max_output_tokens=320, timeout=12, continuation_rounds=1)
+        if not answer:
+            return fallback
+        cleaned = " ".join(answer.split()).strip(' "\n')
+        return cleaned[:400] or fallback
     except Exception as e:
-        logger.error(f"Gemini: {e}"); return fallback
+        logger.error(f"AI mute reason: {e}"); return fallback
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2260,6 +2282,52 @@ async def ai_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "otherwise asks admins to review. Usage: <code>/ai on</code> · <code>/ai off</code>")
 
 
+async def ask_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ask the moderation copilot. Answers are sent in full, across chunks."""
+    message = update.effective_message
+    chat = update.effective_chat
+    if not await _require_admin(update, context, "security"):
+        return
+    question = " ".join(context.args or []).strip()
+    if not question:
+        await message.reply_html(
+            "🤖 <b>Moderation copilot</b>\n\n"
+            "Ask for a rule, announcement, warning text or a second opinion.\n"
+            "Usage: <code>/ask Should I ban this giveaway message?</code>")
+        return
+    if not GEMINI_API_KEY:
+        await message.reply_text(
+            "ℹ️ AI is unavailable: GEMINI_API_KEY is not configured on the server.")
+        return
+
+    settings = await get_group_settings(chat.id) or {}
+    facts = {
+        "group": chat.title,
+        "group_id": chat.id,
+        "rules": (settings.get("rules_text") or "not set")[:1200],
+        "captcha": "on" if settings.get("captcha_enabled") else "off",
+        "anti_flood": "on" if settings.get("anti_flood_enabled") else "off",
+        "anti_raid": "on" if settings.get("anti_raid_enabled") else "off",
+        "max_warnings": settings.get("max_warnings", 3),
+        "ai_review": "on" if settings.get("ai_moderation_enabled") else "off",
+    }
+    thinking = await message.reply_text("🤖 Thinking…")
+    answer = await ai.answer(GEMINI_API_KEY, question, context=facts)
+    try:
+        await thinking.delete()
+    except Exception:
+        pass
+    if not answer:
+        await message.reply_text(
+            "⚠️ The AI service did not answer. Check GEMINI_API_KEY and GEMINI_MODEL.")
+        return
+    chunks = await send_long_message(message, answer)
+    await log_moderation(
+        chat.id, "ai_assist",
+        actor_id=update.effective_user.id if update.effective_user else 0,
+        metadata={"question": question[:200], "chunks": chunks})
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # ADMIN KEYBOARD
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2581,6 +2649,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/blockdomain example.com — Block a domain\n"
         "/trusteddomain example.com — Allow a domain\n"
         "/ai on|off — Optional AI spam review\n"
+        "/ask question — Ask the AI moderation copilot (full answers)\n"
         "/logchannel @channel — Moderation log channel\n"
         "/setrules text · /rules — Group rules\n"
         "/stats — Group analytics\n\n"
@@ -2968,18 +3037,14 @@ async def send_welcome_message(chat, new_member, context, settings: dict):
                 try:
                     texts  = [msg_text] + [b[0] for b in buttons]
                     joined = "\n---\n".join(texts)
-                    prompt = (f"Translate to {user_lang}, preserving HTML tags, emojis. "
-                              f"Sections by --- → same order by ---:\n{joined}")
-                    import httpx
-                    async with httpx.AsyncClient(timeout=8) as client:
-                        resp = await client.post(
-                            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-                            headers={"x-goog-api-key": GEMINI_API_KEY,
-                                     "Content-Type": "application/json"},
-                            json={"contents": [{"parts": [{"text": prompt}]}],
-                                  "generationConfig": {"maxOutputTokens": 500}})
-                    if resp.status_code == 200:
-                        parts = resp.json()['candidates'][0]['content']['parts'][0]['text'].split("\n---\n")
+                    prompt = (f"Translate to {user_lang}, preserving HTML tags, emojis and every line. "
+                              f"Return every section in the same order, separated by ---. "
+                              f"Do not shorten or omit anything:\n{joined}")
+                    translated = await ai.generate(
+                        GEMINI_API_KEY, prompt, system=None,
+                        max_output_tokens=1200, timeout=15, continuation_rounds=1)
+                    if translated:
+                        parts = translated.split("\n---\n")
                         if len(parts) == len(texts):
                             msg_text = parts[0]
                             buttons  = [(parts[i+1], buttons[i][1]) for i in range(len(buttons))]
@@ -3984,6 +4049,7 @@ async def startup_event():
     ptb_application.add_handler(CommandHandler("blockdomain",    blockdomain_command,    gf))
     ptb_application.add_handler(CommandHandler("trusteddomain",  trusteddomain_command,  gf))
     ptb_application.add_handler(CommandHandler("ai",             ai_command,             gf))
+    ptb_application.add_handler(CommandHandler("ask",            ask_command,            gf))
 
     # Callbacks
     ptb_application.add_handler(CallbackQueryHandler(callback_query_router))
@@ -4058,6 +4124,7 @@ async def startup_event():
             ("antiraid", "Anti-raid settings"),
             ("lockdown", "Emergency lockdown on/off"),
             ("stats", "Group statistics"),
+            ("ask", "Ask the AI moderation copilot"),
             ("rules", "Show group rules"),
             ("report", "Report a member"),
         ])

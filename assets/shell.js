@@ -9,6 +9,7 @@
     { group: "Operations" },
     { href: "home.html", icon: "◈", label: "Overview" },
     { href: "groups.html", icon: "▤", label: "Groups" },
+    { href: "channels.html", icon: "◫", label: "Channels" },
     { href: "join-requests.html", icon: "⇥", label: "Join requests" },
     { href: "reports.html", icon: "⚑", label: "Reports" },
     { group: "Protection" },
@@ -53,6 +54,7 @@
     mobile.innerHTML = [
       ["home.html", "◈", "Home"],
       ["groups.html", "▤", "Groups"],
+      ["channels.html", "◫", "Channels"],
       ["moderation.html", "⛊", "Mods"],
       ["reports.html", "⚑", "Reports"],
       ["profile.html", "◉", "Profile"],

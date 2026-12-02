@@ -328,37 +328,110 @@ async def moderation(limit: int = Query(default=50, ge=1, le=200), uid: int = De
 class ModerationAction(BaseModel):
     chat_id: int
     user_id: int
+    reason: Optional[str] = Field(default=None, max_length=400)
+    duration_hours: Optional[int] = Field(default=24, ge=1, le=8760)
+
+
+MODERATION_ACTIONS = ("warn", "mute", "ban", "kick", "unban", "unmute")
+
+NO_PERMISSIONS = {
+    "can_send_messages": False, "can_send_photos": False, "can_send_videos": False,
+    "can_send_documents": False, "can_send_audios": False, "can_send_polls": False,
+    "can_send_voice_notes": False, "can_send_video_notes": False,
+}
+ALL_MESSAGE_PERMISSIONS = {
+    "can_send_messages": True, "can_send_photos": True, "can_send_videos": True,
+    "can_send_documents": True, "can_send_audios": True, "can_send_polls": True,
+    "can_send_voice_notes": True, "can_send_video_notes": True,
+}
 
 
 @router.post("/moderation/{action}")
 async def moderation_action(action: str, body: ModerationAction, uid: int = Depends(current_uid)):
-    if action not in ("unban", "unmute"):
+    """Warn, mute, ban, kick, unban or unmute from the dashboard.
+
+    Every action re-checks that the caller owns the group, then executes the
+    Telegram call before touching the local records, so a rejected API call
+    never leaves a phantom ban in the database.
+    """
+    if action not in MODERATION_ACTIONS:
         raise HTTPException(status_code=400, detail="Unsupported action")
     require_group(uid, body.chat_id)
-    if action == "unban":
-        ok = await _telegram("unbanChatMember", {"chat_id": body.chat_id, "user_id": body.user_id, "only_if_banned": True})
-    else:
+
+    reason = (body.reason or "").strip()[:400] or f"{action.title()} from dashboard"
+    hours = int(body.duration_hours or 24)
+    until = int((datetime.now(timezone.utc) + timedelta(hours=hours)).timestamp())
+
+    if action == "warn":
+        try:
+            db().table("warnings").insert({
+                "chat_id": body.chat_id, "user_id": body.user_id,
+                "warned_by": uid, "reason": reason,
+            }).execute()
+            count = (
+                db().table("warnings").select("id", count="exact")
+                .eq("chat_id", body.chat_id).eq("user_id", body.user_id)
+                .execute().count or 0
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+        return {"status": "ok", "action": action, "warnings": count}
+
+    if action == "mute":
         ok = await _telegram("restrictChatMember", {
             "chat_id": body.chat_id, "user_id": body.user_id,
-            "permissions": {"can_send_messages": True, "can_send_photos": True,
-                            "can_send_videos": True, "can_send_documents": True,
-                            "can_send_audios": True, "can_send_polls": True,
-                            "can_send_voice_notes": True, "can_send_video_notes": True},
+            "permissions": NO_PERMISSIONS, "until_date": until,
+        })
+    elif action == "ban":
+        ok = await _telegram("banChatMember", {
+            "chat_id": body.chat_id, "user_id": body.user_id,
+        })
+    elif action == "kick":
+        ok = await _telegram("banChatMember", {
+            "chat_id": body.chat_id, "user_id": body.user_id,
+        }) and await _telegram("unbanChatMember", {
+            "chat_id": body.chat_id, "user_id": body.user_id, "only_if_banned": True,
+        })
+    elif action == "unban":
+        ok = await _telegram("unbanChatMember", {
+            "chat_id": body.chat_id, "user_id": body.user_id, "only_if_banned": True,
+        })
+    else:  # unmute
+        ok = await _telegram("restrictChatMember", {
+            "chat_id": body.chat_id, "user_id": body.user_id,
+            "permissions": ALL_MESSAGE_PERMISSIONS,
         })
     if not ok:
         raise HTTPException(status_code=502, detail="Telegram rejected the action")
+
     try:
-        if action == "unban":
-            db().table("bans").update({"is_active": False}).eq("chat_id", body.chat_id).eq("user_id", body.user_id).execute()
-        else:
-            db().table("mutes").update({"is_active": False}).eq("chat_id", body.chat_id).eq("user_id", body.user_id).execute()
+        if action in ("ban", "kick"):
+            db().table("bans").insert({
+                "chat_id": body.chat_id, "user_id": body.user_id,
+                "banned_by": uid, "reason": reason, "is_active": action == "ban",
+            }).execute()
+            if action == "kick":
+                db().table("bans").update({"is_active": False}).eq(
+                    "chat_id", body.chat_id).eq("user_id", body.user_id).execute()
+        elif action == "unban":
+            db().table("bans").update({"is_active": False}).eq(
+                "chat_id", body.chat_id).eq("user_id", body.user_id).execute()
+        elif action == "mute":
+            db().table("mutes").insert({
+                "chat_id": body.chat_id, "user_id": body.user_id,
+                "muted_by": uid, "reason": reason,
+                "mute_until": (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(),
+            }).execute()
+        elif action == "unmute":
+            db().table("mutes").update({"is_active": False}).eq(
+                "chat_id", body.chat_id).eq("user_id", body.user_id).execute()
         db().table("moderation_logs").insert({
             "chat_id": body.chat_id, "actor_id": uid, "target_id": body.user_id,
-            "action": action,
+            "action": action, "reason": reason,
         }).execute()
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
-    return {"status": "ok"}
+    return {"status": "ok", "action": action}
 
 
 @router.get("/reports")
@@ -445,9 +518,192 @@ async def decide_join(
     return {"status": "ok"}
 
 
+# ---------------------------------------------------------------------------
+# Channels
+# ---------------------------------------------------------------------------
+CHANNEL_EDITABLE_FIELDS = {
+    "auto_approve", "approval_delay", "welcome_message", "welcome_timer",
+    "discussion_group_id",
+}
+
+
+def require_channel(uid: int, channel_id: int) -> dict:
+    rows = [c for c in owned_channels(uid) if int(c.get("channel_id", 0)) == int(channel_id)]
+    if not rows:
+        raise HTTPException(status_code=404, detail="Channel not found")
+    return rows[0]
+
+
+class ChannelSettingsUpdate(BaseModel):
+    auto_approve: Optional[bool] = None
+    approval_delay: Optional[int] = Field(default=None, ge=0, le=86400)
+    welcome_message: Optional[str] = Field(default=None, max_length=4000)
+    welcome_timer: Optional[int] = Field(default=None, ge=0, le=86400)
+    discussion_group_id: Optional[int] = None
+
+
+class ScheduledPostCreate(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
+    scheduled_at: str = Field(min_length=10, max_length=40)
+    parse_mode: Optional[str] = Field(default="HTML", pattern="^(HTML|Markdown|MarkdownV2|Plain)$")
+    photo_file_id: Optional[str] = Field(default=None, max_length=400)
+
+
 @router.get("/channels")
 async def channels(uid: int = Depends(current_uid)):
-    return {"channels": owned_channels(uid)}
+    rows = owned_channels(uid)
+    rows.sort(key=lambda c: c.get("created_at") or "", reverse=True)
+    return {"channels": rows}
+
+
+def _channel_join_series(channel_id: int, days: int = 30) -> list:
+    start = (datetime.now(timezone.utc) - timedelta(days=days - 1)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    counts = {}
+    for offset in range(days):
+        day = (start + timedelta(days=offset)).date()
+        counts[day.isoformat()] = 0
+    try:
+        rows = (
+            db().table("channel_members").select("joined_at")
+            .eq("channel_id", channel_id).gte("joined_at", start.isoformat())
+            .limit(5000).execute().data or []
+        )
+    except Exception:
+        rows = []
+    for row in rows:
+        key = str(row.get("joined_at") or "")[:10]
+        if key in counts:
+            counts[key] += 1
+    return [{"day": day, "joins": total} for day, total in counts.items()]
+
+
+@router.get("/channels/{channel_id}")
+async def channel_detail(channel_id: int, uid: int = Depends(current_uid)):
+    channel = require_channel(uid, channel_id)
+
+    def safe(fn, fallback):
+        try:
+            return fn()
+        except Exception:
+            return fallback
+
+    total = safe(lambda: db().table("channel_members").select("id", count="exact")
+                 .eq("channel_id", channel_id).execute().count or 0, 0)
+    onboarded = safe(lambda: db().table("channel_members").select("id", count="exact")
+                     .eq("channel_id", channel_id).eq("onboarded", True).execute().count or 0, 0)
+    week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    joined_week = safe(lambda: db().table("channel_members").select("id", count="exact")
+                       .eq("channel_id", channel_id).gte("joined_at", week_ago)
+                       .execute().count or 0, 0)
+    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    joined_today = safe(lambda: db().table("channel_members").select("id", count="exact")
+                        .eq("channel_id", channel_id).gte("joined_at", today)
+                        .execute().count or 0, 0)
+    pending_posts = safe(lambda: db().table("scheduled_posts").select("id", count="exact")
+                         .eq("channel_id", channel_id).eq("status", "pending")
+                         .execute().count or 0, 0)
+    recent_members = safe(lambda: db().table("channel_members")
+                          .select("user_id,username,first_name,joined_at,onboarded,invite_source")
+                          .eq("channel_id", channel_id).order("joined_at", desc=True)
+                          .limit(10).execute().data or [], [])
+    return {
+        "channel": channel,
+        "analytics": {
+            "total_members": total,
+            "onboarded": onboarded,
+            "joined_this_week": joined_week,
+            "joined_today": joined_today,
+            "pending_posts": pending_posts,
+            "daily": _channel_join_series(channel_id),
+        },
+        "recent_members": recent_members,
+    }
+
+
+@router.patch("/channels/{channel_id}")
+async def update_channel(
+    channel_id: int, payload: ChannelSettingsUpdate, uid: int = Depends(current_uid)
+):
+    require_channel(uid, channel_id)
+    data = payload.model_dump(exclude_unset=True)
+    data = {k: v for k, v in data.items() if k in CHANNEL_EDITABLE_FIELDS}
+    if not data:
+        raise HTTPException(status_code=400, detail="No editable fields supplied")
+    data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        db().table("channel_settings").update(data).eq("channel_id", channel_id).execute()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+    return {"status": "ok", "updated": sorted(k for k in data if k != "updated_at")}
+
+
+@router.get("/channels/{channel_id}/posts")
+async def list_channel_posts(
+    channel_id: int, limit: int = Query(default=40, ge=1, le=200),
+    uid: int = Depends(current_uid),
+):
+    require_channel(uid, channel_id)
+    try:
+        rows = (
+            db().table("scheduled_posts").select("*")
+            .eq("channel_id", channel_id).order("created_at", desc=True)
+            .limit(limit).execute().data or []
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+    return {"posts": rows}
+
+
+@router.post("/channels/{channel_id}/posts")
+async def create_channel_post(
+    channel_id: int, body: ScheduledPostCreate, uid: int = Depends(current_uid)
+):
+    require_channel(uid, channel_id)
+    try:
+        when = datetime.fromisoformat(body.scheduled_at.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="scheduled_at must be an ISO timestamp") from exc
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    if when < datetime.now(timezone.utc) - timedelta(minutes=5):
+        raise HTTPException(status_code=400, detail="scheduled_at is in the past")
+    row = {
+        "channel_id": channel_id,
+        "content": body.content.strip(),
+        "scheduled_at": when.astimezone(timezone.utc).isoformat(),
+        "added_by": uid,
+        "parse_mode": body.parse_mode or "HTML",
+        "photo_file_id": body.photo_file_id or None,
+        "status": "pending",
+    }
+    try:
+        result = db().table("scheduled_posts").insert(row).execute()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+    return {"status": "ok", "post": (result.data or [row])[0]}
+
+
+@router.delete("/channels/{channel_id}/posts/{post_id}")
+async def cancel_channel_post(
+    channel_id: int, post_id: int, uid: int = Depends(current_uid)
+):
+    require_channel(uid, channel_id)
+    try:
+        rows = (
+            db().table("scheduled_posts").select("id,status")
+            .eq("channel_id", channel_id).eq("id", post_id).execute().data or []
+        )
+        if not rows:
+            raise HTTPException(status_code=404, detail="Post not found")
+        if rows[0].get("status") != "pending":
+            raise HTTPException(status_code=409, detail="Only pending posts can be cancelled")
+        db().table("scheduled_posts").update({"status": "cancelled"}).eq("id", post_id).execute()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
+    return {"status": "ok"}
 
 
 @router.get("/analytics/{chat_id}")

@@ -134,6 +134,15 @@
           <div id="wordLists" class="stack" style="margin-top:14px"></div>
         </section>
 
+        <section class="card" style="margin-top:16px" aria-labelledby="insightsTitle">
+          <div class="spread">
+            <div><h2 class="card-title" id="insightsTitle">30-day insights</h2>
+              <p class="card-sub">Moderation actions, daily message aggregates and the most active members.</p></div>
+            <button class="btn btn-ghost btn-sm" id="loadInsights" type="button">Refresh insights</button>
+          </div>
+          <div id="insights"><div class="skeleton block"></div><div class="skeleton block"></div></div>
+        </section>
+
         <section class="card" style="margin-top:16px" aria-labelledby="staffTitle">
           <h2 class="card-title" id="staffTitle">Delegated staff</h2>
           <p class="card-sub">Roles configured in Telegram. Telegram admins always retain full access.</p>
@@ -177,6 +186,50 @@
     }).join("");
   }
 
+  async function loadInsights() {
+    const wrap = document.getElementById("insights");
+    GP.skeleton(wrap, 2);
+    try {
+      const data = await GP.api("/api/analytics/" + encodeURIComponent(chatId));
+      const actions = data.actions || {};
+      const entries = Object.keys(actions).map(function (key) { return [key, actions[key]]; });
+      entries.sort(function (a, b) { return b[1] - a[1]; });
+      const total = entries.reduce(function (sum, row) { return sum + Number(row[1] || 0); }, 0);
+      const daily = (data.daily || []).slice(-21);
+      const maxMessages = Math.max.apply(null, daily.map(function (row) {
+        return Number(row.messages || 0);
+      }).concat([1]));
+      const top = data.top_members || [];
+      wrap.innerHTML =
+        '<div class="inline-stats"><div><div class="k">Actions</div><div class="v">' +
+        GP.fmtNumber(total) + '</div></div><div><div class="k">Distinct actions</div><div class="v">' +
+        entries.length + '</div></div><div><div class="k">Days tracked</div><div class="v">' +
+        daily.length + "</div></div></div>" +
+        '<div class="row" style="gap:5px;margin:12px 0">' +
+        (entries.length ? entries.slice(0, 6).map(function (row) {
+          return '<span class="badge">' + GP.escape(row[0].replace(/_/g, " ")) + " · " + row[1] + "</span>";
+        }).join("") : '<span class="muted small">No moderation actions in the last 30 days.</span>') +
+        "</div>" +
+        (daily.length
+          ? '<div class="bars" aria-label="Messages per day">' + daily.map(function (row) {
+              const height = Math.max(3, Math.round((Number(row.messages || 0) / maxMessages) * 100));
+              return '<div class="bar" title="' + GP.escape(row.day) + ": " +
+                GP.escape(row.messages || 0) + ' messages" style="height:' + height + '%"></div>';
+            }).join("") + "</div>"
+          : '<p class="muted small" style="margin:0">No daily aggregates recorded yet. They appear once the bot writes <span class="mono">group_stats_daily</span> rows.</p>') +
+        '<div class="spread" style="margin-top:16px"><h3 class="card-title" style="margin:0">Most active members</h3></div>' +
+        (top.length ? top.map(function (member) {
+          const name = member.username ? "@" + member.username : (member.first_name || String(member.user_id));
+          return '<div class="list-item"><div class="row" style="gap:10px;min-width:0">' +
+            '<span class="avatar">' + GP.escape(name.replace("@", "").slice(0, 2).toUpperCase()) + "</span>" +
+            '<span class="truncate" style="font-weight:600;font-size:13px">' + GP.escape(name) + "</span></div>" +
+            '<span class="badge">' + GP.fmtNumber(member.message_count) + " msgs</span></div>";
+        }).join("") : '<p class="muted small" style="margin:0">No member activity recorded yet.</p>');
+    } catch (error) {
+      wrap.innerHTML = '<div class="alert alert-error">' + GP.escape(error.message) + "</div>";
+    }
+  }
+
   function renderStaff() {
     const list = document.getElementById("staffList");
     if (!detail.staff || !detail.staff.length) {
@@ -213,6 +266,7 @@
       });
       renderWords();
       renderStaff();
+      loadInsights();
       document.getElementById("loading").hidden = true;
       document.getElementById("page").hidden = false;
     } catch (error) {
@@ -246,6 +300,8 @@
       button.disabled = false;
     }
   });
+
+  document.getElementById("loadInsights").addEventListener("click", loadInsights);
 
   document.getElementById("addWord").addEventListener("click", async function () {
     const value = document.getElementById("wordValue").value.trim();

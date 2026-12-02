@@ -18,12 +18,9 @@
     { "src": "/profile", "dest": "/profile.html" },
     { "src": "/groups", "dest": "/groups.html" },
     { "src": "/group-settings", "dest": "/group-settings.html" },
+    { "src": "/channels", "dest": "/channels.html" },
     { "src": "/join-requests", "dest": "/join-requests.html" },
     { "src": "/moderation", "dest": "/moderation.html" },
     { "src": "/reports", "dest": "/reports.html" }
-  ],
-  "crons": [
-    { "path": "/run-cleanup", "schedule": "* * * * *" },
-    { "path": "/run-group-cleanup", "schedule": "0 3 * * *" }
   ]
 }

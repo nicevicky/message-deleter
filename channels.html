@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GroupPilot — Channels</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/theme.css">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body data-title="Channels" data-sub="Approval mode, welcome DMs, join analytics and scheduled posts">
+<div class="shell">
+  <aside class="sidebar" id="sidebar"></aside>
+  <div class="main">
+    <header class="topbar" id="topbar"></header>
+    <main class="content">
+      <section class="grid grid-4" aria-label="Channel summary">
+        <div class="stat"><div class="stat-label">Channels</div><div class="stat-value" id="sumChannels">—</div><div class="stat-note">Connected to the bot</div></div>
+        <div class="stat"><div class="stat-label">Tracked members</div><div class="stat-value" id="sumMembers">—</div><div class="stat-note">Observed through join requests</div></div>
+        <div class="stat"><div class="stat-label">Joined this week</div><div class="stat-value" id="sumWeek">—</div><div class="stat-note">New subscribers, last 7 days</div></div>
+        <div class="stat"><div class="stat-label">Pending posts</div><div class="stat-value" id="sumPosts">—</div><div class="stat-note">Waiting for the cleanup job</div></div>
+      </section>
+
+      <div class="split" style="margin-top:16px">
+        <aside class="card" aria-labelledby="channelListTitle">
+          <div class="spread" style="margin-bottom:10px">
+            <div>
+              <h2 class="card-title" id="channelListTitle">Your channels</h2>
+              <p class="card-sub" style="margin:0">Each channel keeps its own settings</p>
+            </div>
+            <a class="btn btn-sm" href="https://t.me/GroupPilotBot?startchannel=true" target="_blank" rel="noopener">Add</a>
+          </div>
+          <div id="channelList"><div class="skeleton block"></div><div class="skeleton block"></div></div>
+        </aside>
+
+        <div>
+          <div class="card" id="detailEmpty">
+            <div class="empty"><span class="empty-mark">◫</span>Add the bot to a channel as admin, or pick a channel to manage it.</div>
+          </div>
+
+          <div id="detail" hidden>
+            <div class="card">
+              <div class="spread">
+                <div style="min-width:0">
+                  <h2 class="card-title" id="chName">Channel</h2>
+                  <p class="card-sub mono" id="chMeta" style="margin:2px 0 0">—</p>
+                </div>
+                <div class="row">
+                  <span class="badge" id="chApproval">—</span>
+                  <a class="btn btn-ghost btn-sm" id="chOpen" href="#" target="_blank" rel="noopener">Open in Telegram</a>
+                </div>
+              </div>
+              <div class="tabs" role="tablist" aria-label="Channel sections" style="margin-top:14px">
+                <button class="tab active" type="button" data-pane="overview" role="tab" aria-selected="true">Overview</button>
+                <button class="tab" type="button" data-pane="approval" role="tab" aria-selected="false">Approval &amp; welcome</button>
+                <button class="tab" type="button" data-pane="posts" role="tab" aria-selected="false">Scheduled posts</button>
+              </div>
+            </div>
+
+            <section class="card" data-pane="overview" style="margin-top:16px" aria-labelledby="ovTitle">
+              <div class="spread">
+                <div><h2 class="card-title" id="ovTitle">Join analytics</h2>
+                  <p class="card-sub">Daily join requests the bot observed over the last 30 days.</p></div>
+                <button class="btn btn-ghost btn-sm" type="button" id="refreshOverview">Refresh</button>
+              </div>
+              <div class="grid grid-4" style="margin-bottom:14px">
+                <div class="stat"><div class="stat-label">Tracked</div><div class="stat-value" id="anTotal">—</div></div>
+                <div class="stat"><div class="stat-label">Joined today</div><div class="stat-value" id="anToday">—</div></div>
+                <div class="stat"><div class="stat-label">Last 7 days</div><div class="stat-value" id="anWeek">—</div></div>
+                <div class="stat"><div class="stat-label">Welcome sent</div><div class="stat-value" id="anOnboarded">—</div></div>
+              </div>
+              <div class="bars" id="joinBars" aria-label="Joins per day"></div>
+              <div class="bars-label muted small" id="barsLabel"></div>
+              <div class="spread" style="margin-top:16px">
+                <h3 class="card-title" style="margin:0">Recent members</h3>
+                <span class="muted small">Telegram only exposes members the bot saw join</span>
+              </div>
+              <div id="recentMembers"></div>
+            </section>
+
+            <section class="card" data-pane="approval" style="margin-top:16px" hidden aria-labelledby="approvalTitle">
+              <h2 class="card-title" id="approvalTitle">Approval &amp; welcome DM</h2>
+              <p class="card-sub">Approve join requests automatically, or let an admin decide from Telegram.</p>
+              <form id="approvalForm">
+                <div class="switch-row">
+                  <div><div class="label">Auto-approve join requests</div>
+                    <div class="desc">Off means every request waits for an admin tap</div></div>
+                  <label class="switch"><input type="checkbox" data-channel-field="auto_approve"><span class="track"></span></label>
+                </div>
+                <div class="grid grid-2" style="margin-top:14px">
+                  <div class="field"><label for="approval_delay">Approval delay (seconds)</label>
+                    <input class="input" id="approval_delay" type="number" min="0" max="86400" data-channel-field="approval_delay">
+                    <span class="hint">Waits before approving, useful against fast raid joins.</span></div>
+                  <div class="field"><label for="welcome_timer">Delete welcome DM after (s, 0 = never)</label>
+                    <input class="input" id="welcome_timer" type="number" min="0" max="86400" data-channel-field="welcome_timer"></div>
+                </div>
+                <div class="field" style="margin-top:14px">
+                  <label for="welcome_message">Welcome DM (HTML allowed)</label>
+                  <textarea class="input" id="welcome_message" data-channel-field="welcome_message" placeholder="👋 Welcome to {CHAT_TITLE}, {USER_NAME}!"></textarea>
+                  <span class="hint">Variables: {USER_NAME}, {USER_ID}, {CHAT_TITLE}, {BOT_NAME}. Buttons: [Text](https://link)</span>
+                </div>
+                <div class="row" style="margin-top:14px">
+                  <button class="btn btn-primary" type="submit">Save channel settings</button>
+                  <span class="muted small" id="channelSaveState"></span>
+                </div>
+              </form>
+            </section>
+
+            <section class="card" data-pane="posts" style="margin-top:16px" hidden aria-labelledby="postsTitle">
+              <h2 class="card-title" id="postsTitle">Scheduled posts</h2>
+              <p class="card-sub">The cleanup job publishes due posts when cron-job.org calls <span class="mono">/run-cleanup</span>.</p>
+              <form id="postForm">
+                <div class="field">
+                  <label for="postContent">Post text</label>
+                  <textarea class="input" id="postContent" maxlength="4000" placeholder="Announcement text…" required></textarea>
+                </div>
+                <div class="grid grid-3" style="margin-top:12px">
+                  <div class="field"><label for="postWhen">Publish at</label>
+                    <input class="input" id="postWhen" type="datetime-local" required></div>
+                  <div class="field"><label for="postMode">Parse mode</label>
+                    <select class="input" id="postMode">
+                      <option value="HTML">HTML</option><option value="Markdown">Markdown</option>
+                      <option value="MarkdownV2">MarkdownV2</option><option value="Plain">Plain</option>
+                    </select></div>
+                  <div class="field"><label for="postPhoto">Photo file_id (optional)</label>
+                    <input class="input" id="postPhoto" maxlength="400" placeholder="AgAD…"></div>
+                </div>
+                <div class="row" style="margin-top:14px">
+                  <button class="btn btn-primary" type="submit">Schedule post</button>
+                  <span class="muted small" id="postState"></span>
+                </div>
+              </form>
+              <div id="postList" style="margin-top:16px"></div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+<nav class="mobile-nav" id="mobileNav" aria-label="Mobile navigation"></nav>
+<script src="assets/shell.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function () {
+  GP.initShell();
+  let channels = [];
+  let detail = null;
+  let currentId = null;
+
+  function selectedChannel() {
+    return channels.filter(function (c) { return String(c.channel_id) === String(currentId); })[0] || null;
+  }
+
+  function renderList() {
+    const list = document.getElementById("channelList");
+    if (!channels.length) {
+      GP.empty(list, "No channels yet. Add the bot as a channel admin.", "◫");
+      return;
+    }
+    list.innerHTML = channels.map(function (ch) {
+      const active = String(ch.channel_id) === String(currentId);
+      return '<button type="button" class="channel-item' + (active ? " active" : "") +
+        '" data-channel="' + GP.escape(ch.channel_id) + '">' +
+        '<span class="avatar">' + GP.escape((ch.channel_title || "C").slice(0, 2).toUpperCase()) + "</span>" +
+        '<span class="channel-item-body"><span class="channel-item-name truncate">' +
+        GP.escape(ch.channel_title || "Untitled channel") + "</span>" +
+        '<span class="muted small truncate">' +
+        GP.escape(ch.channel_username ? "@" + ch.channel_username : "private") + "</span></span>" +
+        '<span class="badge ' + (ch.auto_approve ? "badge-ok" : "badge-warn") + '">' +
+        (ch.auto_approve ? "Auto" : "Manual") + "</span></button>";
+    }).join("");
+  }
+
+  function renderSummary() {
+    document.getElementById("sumChannels").textContent = GP.fmtNumber(channels.length);
+    document.getElementById("sumMembers").textContent = detail ? GP.fmtNumber(detail.analytics.total_members) : "—";
+    document.getElementById("sumWeek").textContent = detail ? GP.fmtNumber(detail.analytics.joined_this_week) : "—";
+    document.getElementById("sumPosts").textContent = detail ? GP.fmtNumber(detail.analytics.pending_posts) : "—";
+  }
+
+  function renderBars(series) {
+    const wrap = document.getElementById("joinBars");
+    const rows = (series || []).slice(-21);
+    if (!rows.length) { GP.empty(wrap, "No join data yet.", "▥"); return; }
+    const max = Math.max.apply(null, rows.map(function (r) { return r.joins; }).concat([1]));
+    wrap.innerHTML = rows.map(function (row) {
+      const height = Math.max(3, Math.round((row.joins / max) * 100));
+      return '<div class="bar" title="' + GP.escape(row.day) + ": " + row.joins +
+        ' joins" style="height:' + height + '%"><span>' + row.joins + "</span></div>";
+    }).join("");
+    document.getElementById("barsLabel").textContent =
+      rows[0].day + " → " + rows[rows.length - 1].day;
+  }
+
+  function renderMembers(rows) {
+    const wrap = document.getElementById("recentMembers");
+    if (!rows || !rows.length) { GP.empty(wrap, "No members recorded yet.", "◉"); return; }
+    wrap.innerHTML = rows.map(function (m) {
+      const name = m.username ? "@" + m.username : (m.first_name || String(m.user_id));
+      return '<div class="list-item"><div class="row" style="gap:10px;min-width:0">' +
+        '<span class="avatar">' + GP.escape(name.replace("@", "").slice(0, 2).toUpperCase()) + "</span>" +
+        '<div style="min-width:0"><div class="truncate" style="font-weight:600;font-size:13px">' +
+        GP.escape(name) + '</div><div class="muted small">' + GP.escape(m.invite_source || "join request") +
+        "</div></div></div><span class=\"muted small\">" + GP.fmtDate(m.joined_at) +
+        (m.onboarded ? ' <span class="badge badge-ok">DM sent</span>' : "") + "</span></div>";
+    }).join("");
+  }
+
+  function setChannelField(name, value) {
+    const el = document.querySelector('[data-channel-field="' + name + '"]');
+    if (!el) return;
+    if (el.type === "checkbox") el.checked = Boolean(value);
+    else el.value = value == null ? "" : value;
+  }
+
+  function renderDetail() {
+    if (!detail) return;
+    const ch = detail.channel;
+    const a = detail.analytics;
+    document.getElementById("detailEmpty").hidden = true;
+    document.getElementById("detail").hidden = false;
+    document.getElementById("chName").textContent = ch.channel_title || "Channel";
+    document.getElementById("chMeta").textContent =
+      "ID " + ch.channel_id + (ch.channel_username ? " · @" + ch.channel_username : " · private");
+    const approval = document.getElementById("chApproval");
+    approval.textContent = ch.auto_approve ? "Auto-approve" : "Manual approval";
+    approval.className = "badge " + (ch.auto_approve ? "badge-ok" : "badge-warn");
+    const open = document.getElementById("chOpen");
+    open.href = ch.channel_username ? "https://t.me/" + ch.channel_username : "https://t.me/c/" + String(ch.channel_id).replace("-100", "");
+    setChannelField("auto_approve", ch.auto_approve);
+    setChannelField("approval_delay", ch.approval_delay);
+    setChannelField("welcome_timer", ch.welcome_timer);
+    setChannelField("welcome_message", ch.welcome_message);
+    document.getElementById("anTotal").textContent = GP.fmtNumber(a.total_members);
+    document.getElementById("anToday").textContent = GP.fmtNumber(a.joined_today);
+    document.getElementById("anWeek").textContent = GP.fmtNumber(a.joined_this_week);
+    document.getElementById("anOnboarded").textContent = GP.fmtNumber(a.onboarded);
+    renderBars(a.daily);
+    renderMembers(detail.recent_members);
+    renderSummary();
+  }
+
+  function renderPosts(posts) {
+    const wrap = document.getElementById("postList");
+    if (!posts || !posts.length) { GP.empty(wrap, "No scheduled posts yet.", "✎"); return; }
+    const order = { pending: 0, sent: 1, failed: 2, cancelled: 3 };
+    posts.sort(function (a, b) { return (order[a.status] || 9) - (order[b.status] || 9); });
+    wrap.innerHTML = posts.map(function (post) {
+      const when = post.status === "sent" ? post.sent_at : post.scheduled_at;
+      const tone = post.status === "sent" ? "badge-ok" : post.status === "pending" ? "badge-warn" :
+        post.status === "failed" ? "badge-danger" : "badge";
+      return '<div class="list-item"><div style="min-width:0">' +
+        '<div class="truncate" style="font-size:13px;font-weight:560">' + GP.escape(post.content || "(photo only)") + "</div>" +
+        '<div class="muted small">' + GP.fmtDate(when) + " · " + GP.escape(post.parse_mode || "HTML") +
+        (post.error ? " · " + GP.escape(post.error) : "") + "</div></div>" +
+        '<div class="row"><span class="badge ' + tone + '">' + GP.escape(post.status) + "</span>" +
+        (post.status === "pending" ? '<button class="btn btn-sm btn-danger" data-cancel-post="' +
+          GP.escape(post.id) + '">Cancel</button>' : "") + "</div></div>";
+    }).join("");
+  }
+
+  async function loadPosts() {
+    if (!currentId) return;
+    try {
+      const data = await GP.api("/api/channels/" + encodeURIComponent(currentId) + "/posts");
+      renderPosts(data.posts || []);
+    } catch (error) { GP.toast(error.message, "error"); }
+  }
+
+  async function openChannel(id, push) {
+    currentId = id;
+    if (push !== false) {
+      const url = new URL(location.href);
+      url.searchParams.set("id", id);
+      history.replaceState(null, "", url);
+    }
+    renderList();
+    document.getElementById("detailEmpty").hidden = false;
+    document.getElementById("detail").hidden = true;
+    try {
+      detail = await GP.api("/api/channels/" + encodeURIComponent(id));
+      renderDetail();
+      await loadPosts();
+    } catch (error) {
+      GP.toast(error.message, "error");
+      GP.empty(document.getElementById("detailEmpty"), "Could not load this channel.", "⚠");
+    }
+  }
+
+  async function loadChannels() {
+    try {
+      const data = await GP.api("/api/channels");
+      channels = data.channels || [];
+      renderList();
+      if (!channels.length) {
+        document.getElementById("detailEmpty").hidden = false;
+        document.getElementById("detail").hidden = true;
+        return;
+      }
+      const wanted = new URLSearchParams(location.search).get("id");
+      const known = channels.filter(function (c) { return String(c.channel_id) === String(wanted); })[0];
+      const target = known ? known.channel_id : channels[0].channel_id;
+      if (String(target) === String(currentId) && detail) return;
+      await openChannel(target);
+    } catch (error) {
+      GP.toast(error.message, "error");
+      GP.empty(document.getElementById("channelList"), "Could not load channels.", "⚠");
+    }
+  }
+
+  document.getElementById("channelList").addEventListener("click", function (event) {
+    const button = event.target.closest("[data-channel]");
+    if (button) openChannel(button.getAttribute("data-channel"));
+  });
+
+  document.querySelectorAll("[data-pane]").forEach(function (button) {
+    if (button.tagName !== "BUTTON") return;
+    button.addEventListener("click", function () {
+      const pane = button.getAttribute("data-pane");
+      document.querySelectorAll("button[data-pane]").forEach(function (other) {
+        const on = other === button;
+        other.classList.toggle("active", on);
+        other.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      document.querySelectorAll("section[data-pane]").forEach(function (section) {
+        section.hidden = section.getAttribute("data-pane") !== pane;
+      });
+    });
+  });
+
+  document.getElementById("approvalForm").addEventListener("submit", async function (event) {
+    event.preventDefault();
+    if (!currentId) return;
+    const state = document.getElementById("channelSaveState");
+    const button = event.target.querySelector('[type="submit"]');
+    button.disabled = true;
+    state.textContent = "Saving…";
+    const payload = {
+      auto_approve: document.querySelector('[data-channel-field="auto_approve"]').checked,
+      approval_delay: Number(document.getElementById("approval_delay").value || 0),
+      welcome_timer: Number(document.getElementById("welcome_timer").value || 0),
+      welcome_message: document.getElementById("welcome_message").value,
+    };
+    try {
+      await GP.api("/api/channels/" + encodeURIComponent(currentId), { method: "PATCH", body: payload });
+      Object.assign(detail.channel, payload);
+      renderDetail();
+      state.textContent = "Saved";
+      GP.toast("Channel settings saved.");
+      setTimeout(function () { state.textContent = ""; }, 2500);
+    } catch (error) {
+      state.textContent = "";
+      GP.toast(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  document.getElementById("postForm").addEventListener("submit", async function (event) {
+    event.preventDefault();
+    if (!currentId) return;
+    const content = document.getElementById("postContent").value.trim();
+    const when = document.getElementById("postWhen").value;
+    const state = document.getElementById("postState");
+    if (!content) { GP.toast("Write the post text first.", "warn"); return; }
+    if (!when) { GP.toast("Choose a publish time.", "warn"); return; }
+    const button = event.target.querySelector('[type="submit"]');
+    button.disabled = true;
+    state.textContent = "Scheduling…";
+    try {
+      await GP.api("/api/channels/" + encodeURIComponent(currentId) + "/posts", {
+        method: "POST",
+        body: {
+          content: content,
+          scheduled_at: new Date(when).toISOString(),
+          parse_mode: document.getElementById("postMode").value,
+          photo_file_id: document.getElementById("postPhoto").value.trim() || null,
+        },
+      });
+      document.getElementById("postContent").value = "";
+      document.getElementById("postPhoto").value = "";
+      state.textContent = "Scheduled";
+      GP.toast("Post scheduled.");
+      await loadPosts();
+      detail = await GP.api("/api/channels/" + encodeURIComponent(currentId));
+      renderDetail();
+      setTimeout(function () { state.textContent = ""; }, 2500);
+    } catch (error) {
+      state.textContent = "";
+      GP.toast(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  document.getElementById("postList").addEventListener("click", async function (event) {
+    const button = event.target.closest("[data-cancel-post]");
+    if (!button) return;
+    if (!await GP.confirm("Cancel post", "This scheduled post will not be published.", "Cancel post")) return;
+    button.disabled = true;
+    try {
+      await GP.api("/api/channels/" + encodeURIComponent(currentId) + "/posts/" +
+        encodeURIComponent(button.getAttribute("data-cancel-post")), { method: "DELETE" });
+      GP.toast("Post cancelled.");
+      await loadPosts();
+      detail = await GP.api("/api/channels/" + encodeURIComponent(currentId));
+      renderDetail();
+    } catch (error) {
+      GP.toast(error.message, "error");
+      button.disabled = false;
+    }
+  });
+
+  document.getElementById("refreshOverview").addEventListener("click", async function () {
+    if (!currentId) return;
+    try {
+      detail = await GP.api("/api/channels/" + encodeURIComponent(currentId));
+      renderDetail();
+      GP.toast("Analytics refreshed.");
+    } catch (error) { GP.toast(error.message, "error"); }
+  });
+
+  (function prefillTime() {
+    const input = document.getElementById("postWhen");
+    const when = new Date(Date.now() + 60 * 60 * 1000);
+    when.setMinutes(when.getMinutes() - when.getTimezoneOffset());
+    input.value = when.toISOString().slice(0, 16);
+  })();
+
+  (async function () {
+    try { await GP.requireAuth(); } catch (_) { location.replace("index.html"); return; }
+    await loadChannels();
+  })();
+})();
+</script>
+</body>
+</html>

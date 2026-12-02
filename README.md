@@ -32,6 +32,7 @@ main.py              FastAPI app, Telegram handlers, moderation, cron jobs
 dashboard_api.py     Authenticated JSON API for the web dashboard
 security.py          Webhook/initData/session verification, safe parsing, escaping
 moderation.py        Flood/raid trackers, spam scoring, optional AI classifier
+ai.py                2026 Gemini client, prompt, continuation and message splitting
 api/main.py          Compatibility shim → re-exports main.app (no duplicated logic)
 database/schema.sql  Complete idempotent schema, indexes, RLS, RPC helpers
 database/migrations/ Additive upgrade for an existing database
@@ -39,6 +40,8 @@ database/rollback/   Reverses only the 2026 upgrade columns/tables
 assets/              Shared dashboard design system and client
 *.html               Dashboard pages (no database credentials)
 tests/test_core.py   Unit tests for security and moderation primitives
+tests/test_handlers.py  Mocked end-to-end handler tests (no live bot)
+tests/test_ai.py     AI chunking, JSON parsing and model selection tests
 ```
 
 Data flow: Telegram → webhook (secret-token verified, update de-duplicated) →
@@ -62,7 +65,8 @@ shared between chats.
    - `SUPABASE_URL`, `SUPABASE_KEY` (service role, server only)
    - `WEBHOOK_URL` = `https://your-app.vercel.app/webhook/webhook`
    - `CRON_SECRET` (required for the cleanup endpoints)
-   - optional: `WEBHOOK_SECRET`, `DASHBOARD_SESSION_SECRET`, `GEMINI_API_KEY`
+   - optional: `WEBHOOK_SECRET`, `DASHBOARD_SESSION_SECRET`, `GEMINI_API_KEY`,
+     `GEMINI_MODEL` (default `gemini-3.8-flash`)
 5. Deploy. The app registers its webhook with a `secret_token`
    (`WEBHOOK_SECRET` or a SHA-256 derivation of the bot token) and rejects
    updates without the matching `X-Telegram-Bot-Api-Secret-Token` header.
@@ -80,16 +84,39 @@ shared between chats.
 | `CRON_SECRET` | yes | Authorises `/run-cleanup` and legacy join APIs |
 | `WEBHOOK_SECRET` | no | Explicit webhook secret; derived automatically |
 | `DASHBOARD_SESSION_SECRET` | no | Session signing key; defaults to bot token |
-| `GEMINI_API_KEY` | no | Optional AI review and mute-reason generation |
+| `GEMINI_API_KEY` | no | AI copilot, mute reasons and per-group review |
+| `GEMINI_MODEL` | no | Gemini model id; defaults to `gemini-3.8-flash` |
 
-### Cron
+### Cron — cron-job.org only
 
-`vercel.json` schedules `/run-cleanup` every minute and `/run-group-cleanup`
-daily. Vercel sends `Authorization: Bearer $CRON_SECRET` when `CRON_SECRET` is
-set. Both endpoints return `403` without it.
+This project does **not** use Vercel Cron. Vercel Hobby rejects any schedule
+that runs more than once a day (`* * * * *` fails with "Hobby accounts are
+limited to daily cron jobs"), so the schedules live in `cron-job.org` instead.
+Both endpoints stay protected by `CRON_SECRET` and return `403` without it.
+
+Create two jobs at [cron-job.org](https://cron-job.org) pointing at your
+deployment. In each job add a custom request header:
+
+```
+X-Cron-Secret: <your CRON_SECRET>
+```
+
+| Job | URL | Schedule |
+|---|---|---|
+| Cleanup | `https://your-app.vercel.app/run-cleanup` | every 1–5 minutes |
+| Group sweep | `https://your-app.vercel.app/run-group-cleanup` | daily, e.g. 03:00 |
+
+Use the HTTP **GET** method and expect a JSON body with `"status":"ok"`. An
+`Authorization: Bearer <CRON_SECRET>` header works too, if you prefer it over
+`X-Cron-Secret`.
 
 `/run-cleanup` handles expired mutes, expired CAPTCHA sessions, automatic
-lockdown expiry, deferred message deletions and scheduled channel posts.
+lockdown expiry, deferred message deletions and due scheduled channel posts,
+so one job covers all time-based work. `/run-group-cleanup` removes groups the
+bot was kicked from.
+
+> Keep the schedule at 1–5 minutes, not every second: each run wakes the
+> serverless function, and scheduled channel posts are only due to the minute.
 
 ---
 
@@ -104,6 +131,11 @@ lockdown expiry, deferred message deletions and scheduled channel posts.
 **Security:** `/captcha on|off|mode button|math|text` `/antiflood [on|off|limit window action]`
 `/antiraid [on|off|threshold window]` `/lockdown on|off` `/blockdomain` `/trusteddomain`
 `/ai on|off` `/logchannel @channel|id|off`
+
+**AI copilot:** `/ask <question>` — asks the 2026 Gemini model for rules,
+announcements, warning text or a second opinion. Answers are continued across
+`MAX_TOKENS` and split safely across Telegram's 4096-character limit, so long
+replies arrive complete instead of being cut off at the first message.
 
 **Channels:** add the bot as channel admin — it auto-registers. Approve/reject
 join requests, set welcome DMs, create text/photo posts with buttons, and
@@ -146,9 +178,23 @@ schedule posts from the channel menu.
 ## Dashboard
 
 Dark/light responsive console with real data only: overview metrics, group list,
-per-group settings, filter management, moderation actions, reports, join
-requests, security posture audit and profile. It shows an explicit error when
-opened outside Telegram, because identity cannot be verified there.
+per-group settings, 30-day insights, filter management, moderation actions,
+reports, join requests, security posture audit and profile. It shows an explicit
+error when opened outside Telegram, because identity cannot be verified there.
+
+**Channels** (`channels.html`) is a full channel console behind the same
+Telegram-verified session:
+
+- approval mode — auto-approve on/off and a per-channel approval delay;
+- welcome DM — template, `{USER_NAME}`/`{CHAT_TITLE}` variables and auto-delete timer;
+- join analytics — tracked members, today/7-day joins, 30-day bar chart and the
+  most recent joiners the bot actually observed;
+- scheduled posts — queue a text/photo post with HTML/Markdown/plain parse mode
+  and cancel pending posts before the cleanup job sends them.
+
+**Moderation** can now warn, mute, ban, kick, unban and unmute a user id
+directly from the dashboard. Every action re-checks group ownership, calls
+Telegram first and only then writes the local record and audit log.
 
 ---
 
@@ -156,14 +202,16 @@ opened outside Telegram, because identity cannot be verified there.
 
 ```bash
 python3 -m unittest discover -s tests -v
-python3 -m py_compile main.py dashboard_api.py security.py moderation.py
+python3 -m py_compile main.py dashboard_api.py security.py moderation.py ai.py
 ```
 
 The tests cover `initData` HMAC validation (valid/tampered/stale), session
 signing and expiry, webhook secret comparison, domain parsing, duration parsing,
 safe callback parsing, HTML escaping, flood/raid windows and spam scoring.
 
-`tests/test_handlers.py` drives the real handlers with genuine
+`tests/test_ai.py` covers Telegram-safe chunking (paragraph/word boundaries,
+HTML tags, fenced code) and JSON reply parsing. `tests/test_handlers.py`
+drives the real handlers with genuine
 python-telegram-bot objects and a fake Bot that records API calls, with all
 database helpers mocked: CAPTCHA issue/pass/fail, anti-flood mute/ban, anti-raid
 lockdown and notify-only, moderation-log persistence and log-channel mirroring

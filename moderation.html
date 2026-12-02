@@ -15,7 +15,34 @@
   <div class="main">
     <header class="topbar" id="topbar"></header>
     <main class="content">
-      <div class="row" role="tablist" aria-label="Moderation views">
+      <section class="card" aria-labelledby="actTitle">
+        <div class="spread">
+          <div><h2 class="card-title" id="actTitle">Take action</h2>
+            <p class="card-sub">Warn, mute, ban, kick, unban or unmute a member immediately. The bot must be an admin in that group.</p></div>
+          <span class="badge">Telegram-verified session</span>
+        </div>
+        <form id="actionForm" class="form-grid">
+          <div class="field"><label for="actChat">Group</label>
+            <select class="input" id="actChat" required><option value="">Loading…</option></select></div>
+          <div class="field"><label for="actUser">User ID</label>
+            <input class="input" id="actUser" type="number" min="1" placeholder="123456789" required></div>
+          <div class="field"><label for="actType">Action</label>
+            <select class="input" id="actType">
+              <option value="warn">Warn</option><option value="mute">Mute</option>
+              <option value="ban">Ban</option><option value="kick">Kick</option>
+              <option value="unban">Unban</option><option value="unmute">Unmute</option>
+            </select></div>
+          <div class="field"><label for="actHours">Duration (hours)</label>
+            <input class="input" id="actHours" type="number" min="1" max="8760" value="24"></div>
+          <div class="field" style="grid-column:1/-1"><label for="actReason">Reason</label>
+            <input class="input" id="actReason" maxlength="400" placeholder="Spam link / repeated violations / raid account"></div>
+          <div class="row" style="grid-column:1/-1">
+            <button class="btn btn-primary" type="submit">Apply action</button>
+            <span class="muted small" id="actState"></span></div>
+        </form>
+      </section>
+
+      <div class="row" role="tablist" aria-label="Moderation views" style="margin-top:18px">
         <button class="btn btn-primary" data-tab="warnings" role="tab" aria-selected="true">Warnings</button>
         <button class="btn btn-ghost" data-tab="mutes" role="tab" aria-selected="false">Mutes</button>
         <button class="btn btn-ghost" data-tab="bans" role="tab" aria-selected="false">Bans</button>
@@ -97,6 +124,55 @@
 
   document.getElementById("refresh").addEventListener("click", load);
 
+  async function loadGroupsForActions() {
+    const select = document.getElementById("actChat");
+    try {
+      const data = await GP.api("/api/groups");
+      const groups = data.groups || [];
+      if (!groups.length) {
+        select.innerHTML = '<option value="">No groups connected</option>';
+        return;
+      }
+      select.innerHTML = groups.map(function (group) {
+        return '<option value="' + GP.escape(group.chat_id) + '">' +
+          GP.escape(group.chat_title || String(group.chat_id)) + '</option>';
+      }).join("");
+    } catch (error) {
+      select.innerHTML = '<option value="">Could not load groups</option>';
+      GP.toast(error.message, "error");
+    }
+  }
+
+  document.getElementById("actionForm").addEventListener("submit", async function (event) {
+    event.preventDefault();
+    const state = document.getElementById("actState");
+    const button = event.target.querySelector('[type="submit"]');
+    const action = document.getElementById("actType").value;
+    const payload = {
+      chat_id: Number(document.getElementById("actChat").value),
+      user_id: Number(document.getElementById("actUser").value),
+      reason: document.getElementById("actReason").value.trim() || null,
+      duration_hours: Number(document.getElementById("actHours").value || 24),
+    };
+    if (!payload.chat_id || !payload.user_id) { GP.toast("Pick a group and a user ID.", "warn"); return; }
+    if (!await GP.confirm(action.charAt(0).toUpperCase() + action.slice(1) + " member",
+      "Apply " + action + " to user " + payload.user_id + " now?", action)) return;
+    button.disabled = true;
+    state.textContent = "Applying…";
+    try {
+      const result = await GP.api("/api/moderation/" + action, { method: "POST", body: payload });
+      state.textContent = "Applied";
+      GP.toast(action === "warn" ? "Warning recorded (" + result.warnings + " total)." : "Action applied.");
+      setTimeout(function () { state.textContent = ""; }, 2500);
+      await load();
+    } catch (error) {
+      state.textContent = "";
+      GP.toast(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  });
+
   document.getElementById("tableWrap").addEventListener("click", async function (event) {
     const button = event.target.closest("[data-action]");
     if (!button) return;
@@ -119,6 +195,7 @@
 
   (async function () {
     try { await GP.requireAuth(); } catch (_) { location.replace("index.html"); return; }
+    await loadGroupsForActions();
     await load();
   })();
 })();

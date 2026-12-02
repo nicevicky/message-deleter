@@ -7,8 +7,6 @@ for administrator review, never punish on its own.
 
 from __future__ import annotations
 
-import asyncio
-import json
 import re
 import time
 from collections import defaultdict, deque
@@ -174,55 +172,18 @@ def score_spam(
 # ---------------------------------------------------------------------------
 # Optional AI review (never blocks the event loop, never auto-punishes)
 # ---------------------------------------------------------------------------
-AI_PROMPT = (
-    "You are a Telegram group moderation classifier. Classify the message for "
-    "spam, scam, phishing, fraudulent giveaway or malicious advertising. "
-    "Reply with strict JSON only: "
-    '{"spam": true|false, "confidence": 0.0-1.0, "category": "short label", '
-    '"reason": "under 120 chars"}. Do not include markdown.'
-)
-
-
+# The classifier prompt and transport live in ai.py; this wrapper keeps the
+# historical import path used by main.py and the tests.
 async def ai_classify(
     text: str,
     api_key: Optional[str],
-    model: str = "gemini-2.5-flash",
+    model: Optional[str] = None,
     timeout: float = 8.0,
 ) -> Optional[dict]:
     """Return ``{spam, confidence, category, reason}`` or None on any failure."""
-    if not api_key or not text or len(text) < 5:
-        return None
-    try:
-        import httpx  # imported lazily so the pure helpers stay dependency-free
+    import ai as ai_client
 
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent"
-        )
-        payload = {
-            "contents": [{"parts": [{"text": AI_PROMPT + "\n\nMessage:\n" + text[:4000]}]}],
-            "generationConfig": {"maxOutputTokens": 160, "temperature": 0.1},
-        }
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                url,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json=payload,
-            )
-        if resp.status_code != 200:
-            return None
-        raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-        raw = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
-        data = json.loads(raw)
-        confidence = float(data.get("confidence", 0))
-        return {
-            "spam": bool(data.get("spam")),
-            "confidence": max(0.0, min(1.0, confidence)),
-            "category": str(data.get("category", "unknown"))[:64],
-            "reason": str(data.get("reason", ""))[:200],
-        }
-    except (asyncio.TimeoutError, Exception):
-        return None
+    return await ai_client.classify(text, api_key, model=model)
 
 
 def should_autodelete(score: float, threshold: float = 0.75) -> bool:
