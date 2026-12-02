@@ -10,6 +10,7 @@
     { "src": "/api/(.*)", "dest": "main.py" },
     { "src": "/run-cleanup", "dest": "main.py" },
     { "src": "/run-group-cleanup", "dest": "main.py" },
+    { "src": "/run-migration", "dest": "main.py" },
     { "src": "/assets/(.*)", "dest": "/assets/$1" },
 
     { "src": "/", "dest": "/index.html" },

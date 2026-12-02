@@ -11,6 +11,7 @@ an ownership check.
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -20,7 +21,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from supabase import create_client
 
+import db_setup
 import security
+
+logger = logging.getLogger(__name__)
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
@@ -40,6 +44,22 @@ def db():
     if supabase is None:
         raise HTTPException(status_code=503, detail="Database is not configured")
     return supabase
+
+
+def soft_query(build, default, label: str):
+    """Run a query that is allowed to be missing from the database.
+
+    Optional tables (for example ``group_stats_daily`` on a project that has
+    not run the newest migration yet) fall back to ``default`` instead of
+    turning the whole endpoint into a 502. Every other error is still raised.
+    """
+    try:
+        return build()
+    except Exception as exc:
+        if db_setup.is_missing_table(exc):
+            logger.warning(f"Optional table unavailable ({label}): {exc}")
+            return default
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -711,9 +731,13 @@ async def analytics(chat_id: int, uid: int = Depends(current_uid)):
     require_group(uid, chat_id)
     since = (datetime.now(timezone.utc).date() - timedelta(days=29)).isoformat()
     try:
-        stats = db().table("group_stats_daily").select("*").eq("chat_id", chat_id).gte("day", since).order("day").execute().data or []
+        stats = soft_query(
+            lambda: db().table("group_stats_daily").select("*").eq("chat_id", chat_id).gte("day", since).order("day").execute().data or [],
+            [], "group_stats_daily") or []
         top = db().table("group_members").select("user_id,username,first_name,message_count").eq("chat_id", chat_id).order("message_count", desc=True).limit(10).execute().data or []
-        logs = db().table("moderation_logs").select("action").eq("chat_id", chat_id).gte("created_at", since).execute().data or []
+        logs = soft_query(
+            lambda: db().table("moderation_logs").select("action").eq("chat_id", chat_id).gte("created_at", since).execute().data or [],
+            [], "moderation_logs") or []
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Database error: {exc}") from exc
     actions = {}

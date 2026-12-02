@@ -57,9 +57,11 @@ shared between chats.
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
 2. Create a Supabase project.
-3. Run `database/schema.sql` in the Supabase SQL editor. For an existing
-   database run `database/migrations/2026_12_security_upgrade.sql` instead —
-   it only adds columns/tables and never destroys data.
+3. Create the tables. Either paste `database/schema.sql` into the Supabase SQL
+   editor, or let the app do it for you — see **Database setup** below. For an
+   existing database the additive migration
+   `database/migrations/2026_12_security_upgrade.sql` only adds
+   columns/tables and never destroys data.
 4. Configure environment variables (see `.env.example`):
    - `TELEGRAM_BOT_TOKEN`
    - `SUPABASE_URL`, `SUPABASE_KEY` (service role, server only)
@@ -81,11 +83,79 @@ shared between chats.
 | `SUPABASE_URL` | yes | Database endpoint |
 | `SUPABASE_KEY` | yes | Service-role key (never expose) |
 | `WEBHOOK_URL` | yes | Telegram webhook URL |
-| `CRON_SECRET` | yes | Authorises `/run-cleanup` and legacy join APIs |
+| `CRON_SECRET` | yes | Authorises `/run-cleanup`, `/run-migration` and legacy join APIs |
+| `DATABASE_URL` | recommended | PostgreSQL URI; enables creating missing tables |
+| `AUTO_MIGRATE` | no | `1` (default) runs the schema check on startup |
 | `WEBHOOK_SECRET` | no | Explicit webhook secret; derived automatically |
 | `DASHBOARD_SESSION_SECRET` | no | Session signing key; defaults to bot token |
 | `GEMINI_API_KEY` | no | AI copilot, mute reasons and per-group review |
 | `GEMINI_MODEL` | no | Gemini model id; defaults to `gemini-3.8-flash` |
+
+### Database setup — create missing tables automatically
+
+Supabase's REST API cannot run DDL, so creating tables needs a PostgreSQL
+connection. Set `DATABASE_URL` to the **URI** connection string from
+Supabase → Project Settings → Database (session pooler or direct; include the
+database password) and the app can create everything itself:
+
+* **On startup** — `AUTO_MIGRATE=1` (the default) makes the first request after
+a cold start run the check once per process.
+* **On demand** — call `/run-migration` with the cron secret:
+
+  ```bash
+  curl -s "https://your-app.vercel.app/run-migration" -H "X-Cron-Secret: $CRON_SECRET"
+  ```
+
+  It returns `created_tables`, `missing_tables`, `migrations` and any statement
+  errors.
+* **Locally** —
+
+  ```bash
+  python db_setup.py            # create missing tables + apply new migrations
+  python db_setup.py --status   # only report what exists / what is missing
+  python db_setup.py --file database/schema.sql
+  ```
+
+Every statement is idempotent (`create table if not exists`, `add column if
+not exists`), so **existing tables and rows are never touched** — only missing
+objects are created. Migrations in `database/migrations/` run once each and are
+recorded in `public.schema_migrations`. The runner finishes with
+`notify pgrst, 'reload schema'`, which clears the
+`PGRST205 ... could not find the table in the schema cache` error.
+
+If `DATABASE_URL` is unset the rest of the app keeps working; reads of optional
+tables such as `group_stats_daily` degrade to empty analytics instead of
+returning a 502.
+
+### Telegram webhook setup
+
+The app registers the webhook itself on startup from `WEBHOOK_URL`:
+
+```
+WEBHOOK_URL = https://your-app.vercel.app/webhook/webhook
+WEBHOOK_SECRET = <optional; derived from the bot token when omitted>
+```
+
+To register or inspect it manually (useful after rotating the token or moving
+domains), use the Bot API directly — no extra page is needed:
+
+```bash
+# register (secret token must match WEBHOOK_SECRET, 1-256 chars A-Za-z0-9_-)
+curl -s "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
+  -d "url=https://your-app.vercel.app/webhook/webhook" \
+  -d "secret_token=$WEBHOOK_SECRET" \
+  -d 'allowed_updates=["message","edited_message","callback_query","my_chat_member","chat_member","chat_join_request","message_reaction"]'
+
+# verify
+curl -s "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/getWebhookInfo"
+
+# remove (e.g. to switch back to polling while developing)
+curl -s "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/deleteWebhook"
+```
+
+A healthy `getWebhookInfo` shows your URL, `pending_update_count: 0` and
+`last_error_message` absent. Incoming requests must carry
+`X-Telegram-Bot-Api-Secret-Token`; the app answers `403` otherwise.
 
 ### Cron — cron-job.org only
 

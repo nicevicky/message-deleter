@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
     MessageEntity, ChatPermissions
@@ -28,6 +29,7 @@ from dotenv import load_dotenv
 import security
 import moderation
 import ai
+import db_setup
 from dashboard_api import router as dashboard_router
 
 load_dotenv()
@@ -2153,10 +2155,16 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         banned = supabase.table('bans').select("id", count='exact').eq('chat_id', chat.id).eq('is_active', True).execute().count or 0
         warned = supabase.table('warnings').select("id", count='exact').eq('chat_id', chat.id).execute().count or 0
         top = supabase.table('group_members').select("username,first_name,message_count").eq('chat_id', chat.id).order("message_count", desc=True).limit(5).execute().data or []
-        days = supabase.table('group_stats_daily').select("messages,joins,leaves,spam_deleted").eq('chat_id', chat.id).order("day", desc=True).limit(7).execute().data or []
     except Exception as e:
         await update.effective_message.reply_text(f"❌ Stats unavailable: {e}")
         return
+    try:
+        days = supabase.table('group_stats_daily').select("messages,joins,leaves,spam_deleted").eq('chat_id', chat.id).order("day", desc=True).limit(7).execute().data or []
+    except Exception as e:
+        # The daily aggregate table is optional: show the rest of the stats
+        # instead of failing the whole command.
+        logger.warning(f"group_stats_daily unavailable: {e}")
+        days = []
     top_lines = "\n".join(
         f"{i}. {esc(m.get('username') or m.get('first_name') or m['user_id'])} — {m.get('message_count', 0)}"
         for i, m in enumerate(top, 1)) or "No data yet"
@@ -4004,6 +4012,22 @@ async def callback_query_router(update: Update, context: ContextTypes.DEFAULT_TY
 async def startup_event():
     global ptb_application
     if ptb_application is not None: return
+
+    # Create any missing tables from database/schema.sql (idempotent, once per
+    # process) so a fresh Supabase project or a newly added table never breaks
+    # the dashboard with PGRST205. No-op unless DATABASE_URL is configured.
+    try:
+        report = db_setup.ensure_schema_if_configured()
+        if report:
+            if report.get("created_tables"):
+                logger.info(f"Schema: created {', '.join(report['created_tables'])}")
+            if report.get("missing_tables"):
+                logger.warning(f"Schema still missing: {', '.join(report['missing_tables'])}")
+            for err in report.get("errors", [])[:3]:
+                logger.warning(f"Schema statement failed ({err.get('code')}): {err.get('error')}")
+    except Exception as e:
+        logger.warning(f"Automatic schema check skipped: {e}")
+
     if not TELEGRAM_BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN is not set — bot handlers are disabled "
                      "(the web app and health endpoint remain available).")
@@ -4228,6 +4252,40 @@ async def reject_join_api(request: Request):
         return {"status": "ok"}
     except Exception as e:
         return {"status": "error", "detail": str(e)}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DATABASE SETUP — /run-migration  (create missing tables, apply migrations)
+# ─────────────────────────────────────────────────────────────────────────────
+@app.api_route("/run-migration", methods=["GET", "POST"])
+async def run_migration(request: Request):
+    """Create every table in database/schema.sql that is missing.
+
+    Protected by CRON_SECRET (X-Cron-Secret header or Bearer token). Safe to
+    call repeatedly: existing tables, indexes, functions and migrations are
+    skipped, and no data is ever dropped.
+    """
+    if not _service_request_ok(request):
+        return Response(status_code=403)
+    try:
+        report = db_setup.ensure_schema()
+    except db_setup.SchemaError as e:
+        return JSONResponse(status_code=503,
+                            content={"status": "error", "detail": str(e)})
+    except Exception as e:  # connection / auth problems
+        logger.error(f"Migration failed: {e}")
+        return JSONResponse(status_code=500,
+                            content={"status": "error", "detail": str(e)})
+    payload = {
+        "status": "ok" if report.get("ok") else "partial",
+        "applied": report.get("applied", 0),
+        "skipped": report.get("skipped", 0),
+        "created_tables": report.get("created_tables", []),
+        "missing_tables": report.get("missing_tables", []),
+        "migrations": report.get("migrations", []),
+        "errors": report.get("errors", [])[:5],
+    }
+    return payload
 
 
 # ─────────────────────────────────────────────────────────────────────────────
