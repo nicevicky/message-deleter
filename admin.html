@@ -32,6 +32,35 @@
       </section>
 
       <section class="card" style="margin-top:16px">
+        <div class="spread">
+          <div><h2 class="card-title">Automation &amp; cron</h2>
+            <p class="card-sub">Timed work — auto-delete, scheduled posts, CAPTCHA and mute expiry, lockdown release — only runs when cron-job.org calls these two URLs. This project does not use Vercel Cron.</p></div>
+          <button class="btn btn-ghost btn-sm" id="automationRefresh" type="button">Re-check</button>
+        </div>
+        <div style="margin-top:14px;display:grid;gap:10px">
+          <div>
+            <div class="small muted" style="margin-bottom:4px">Job 1 · every 1–5 minutes · GET</div>
+            <div class="row" style="gap:8px">
+              <input class="input mono" id="cleanupUrl" readonly aria-label="Cleanup cron URL" style="flex:1;min-width:0">
+              <button class="btn btn-sm" type="button" data-copy="cleanupUrl">Copy</button>
+            </div>
+          </div>
+          <div>
+            <div class="small muted" style="margin-bottom:4px">Job 2 · daily · GET</div>
+            <div class="row" style="gap:8px">
+              <input class="input mono" id="groupCleanupUrl" readonly aria-label="Group sweep cron URL" style="flex:1;min-width:0">
+              <button class="btn btn-sm" type="button" data-copy="groupCleanupUrl">Copy</button>
+            </div>
+          </div>
+          <div class="small muted">In cron-job.org open the job → <span class="mono">Advanced</span> → add the header
+            <span class="mono">X-Cron-Secret: &lt;your CRON_SECRET&gt;</span>. Expect HTTP 200 and a JSON body with <span class="mono">"status":"ok"</span>.
+            A 403 means the header is missing or the value does not match.</div>
+          <div class="small muted">Telegram's own webhook is separate: the bot registers <span class="mono" id="webhookUrl">/webhook/webhook</span> on startup from <span class="mono">WEBHOOK_URL</span>. That is what delivers messages for moderation; cron-job.org never points there.</div>
+        </div>
+        <div id="automationWarnings" style="margin-top:14px"><div class="skeleton block"></div></div>
+      </section>
+
+      <section class="card" style="margin-top:16px">
         <h2 class="card-title">Operator checklist</h2>
         <ul class="small muted" style="margin:8px 0 0;padding-left:18px;line-height:1.9">
           <li>Set <span class="mono">WEBHOOK_SECRET</span> or rely on the automatic bot-token-derived secret.</li>
@@ -98,9 +127,68 @@
   }
 
   document.getElementById("refresh").addEventListener("click", load);
+
+  function absolute(path) {
+    return location.origin.replace(/\/$/, "") + path;
+  }
+
+  document.getElementById("cleanupUrl").value = absolute("/run-cleanup");
+  document.getElementById("groupCleanupUrl").value = absolute("/run-group-cleanup");
+  document.getElementById("webhookUrl").textContent = absolute("/webhook/webhook");
+
+  Array.prototype.forEach.call(document.querySelectorAll("[data-copy]"), function (button) {
+    button.addEventListener("click", async function () {
+      const field = document.getElementById(button.getAttribute("data-copy"));
+      const value = field.value;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(value);
+        } else {
+          field.select();
+          document.execCommand("copy");
+        }
+        GP.toast("Copied " + value, "success");
+      } catch (_) { GP.toast("Select the URL and copy it manually", "error"); }
+    });
+  });
+
+  function renderAutomation(data) {
+    const wrap = document.getElementById("automationWarnings");
+    const backlog = data.backlog || {};
+    const parts = [];
+    if (backlog.deletions_queued) {
+      parts.push(backlog.deletions_queued + " delete" + (backlog.deletions_queued === 1 ? "" : "s") + " queued");
+    }
+    if (data.groups !== undefined) parts.push(data.groups + " group(s)");
+    if (data.channels !== undefined) parts.push(data.channels + " channel(s)");
+    const rows = (data.warnings || []).map(function (item) {
+      const badge = item.level === "error" ? "badge-danger" : (item.level === "ok" ? "badge-ok" : "badge-warn");
+      const label = item.level === "error" ? "Blocking" : (item.level === "ok" ? "Healthy" : "Warning");
+      return '<div class="list-item"><div style="min-width:0">' +
+        '<div class="row" style="gap:8px;align-items:center"><span class="badge ' + badge + '">' + label + '</span>' +
+        '<span style="font-weight:650;font-size:13.5px">' + GP.escape(item.title || "") + '</span></div>' +
+        '<div class="muted small" style="margin-top:5px;line-height:1.6">' + GP.escape(item.detail || "") + '</div>' +
+        "</div></div>";
+    }).join("");
+    wrap.innerHTML = (parts.length ? '<div class="small muted" style="margin-bottom:8px">' + GP.escape(parts.join(" · ")) + "</div>" : "") + rows;
+  }
+
+  async function loadAutomation() {
+    const wrap = document.getElementById("automationWarnings");
+    GP.skeleton(wrap, 2);
+    try {
+      renderAutomation(await GP.api("/api/automation"));
+    } catch (error) {
+      wrap.innerHTML = '<div class="list-item"><div class="muted small">' +
+        GP.escape(error.message || "Could not read the automation status") + '</div></div>';
+    }
+  }
+
+  document.getElementById("automationRefresh").addEventListener("click", loadAutomation);
+
   (async function () {
     try { await GP.requireAuth(); } catch (_) { location.replace("index.html"); return; }
-    await load();
+    await Promise.all([load(), loadAutomation()]);
   })();
 })();
 </script>

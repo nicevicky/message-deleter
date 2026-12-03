@@ -810,3 +810,165 @@ async def analytics(chat_id: int, uid: int = Depends(current_uid)):
     for row in logs:
         actions[row["action"]] = actions.get(row["action"], 0) + 1
     return {"daily": stats, "top_members": top, "actions": actions}
+
+
+# ---------------------------------------------------------------------------
+# Automation health — cron-job.org wiring and auto-delete backlog
+# ---------------------------------------------------------------------------
+def _soft_count(build, label: str, errors: dict) -> int:
+    """Count rows for the automation panel, never failing the whole page."""
+    try:
+        return len(build() or [])
+    except Exception as exc:  # missing table/column or network hiccup
+        message = getattr(exc, "message", None) or str(exc)
+        errors[label] = str(message)[:300]
+        return 0
+
+
+def _stale_lockdowns(rows: list) -> int:
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
+    stale = 0
+    for row in rows:
+        if not row.get("lockdown"):
+            continue
+        try:
+            updated = datetime.fromisoformat(str(row.get("updated_at")).replace("Z", "+00:00"))
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            updated = cutoff
+        if updated < cutoff:
+            stale += 1
+    return stale
+
+
+@router.get("/automation")
+async def automation(uid: int = Depends(current_uid)):
+    """Report whether the cron-job.org jobs are wired, and what is backing up.
+
+    The dashboard cannot know when cron-job.org last fired, but every job the
+    app relies on leaves work behind: due deletions, due scheduled posts,
+    expired CAPTCHAs, expired mutes and lockdowns older than an hour. A
+    non-zero backlog is proof that `/run-cleanup` is not being called, so the
+    operator sees a warning instead of silently undelivered deletions.
+    """
+    now = datetime.now(timezone.utc)
+    chat_ids = owned_group_ids(uid)
+    channel_ids = [int(c["channel_id"]) for c in owned_channels(uid) if c.get("channel_id")]
+    group_rows = owned_groups(uid)
+    errors: dict = {}
+
+    # owned_groups() hides read failures on purpose; probe once here so an
+    # unreachable database or missing table is reported instead of looking
+    # like a healthy, empty account.
+    try:
+        db().table("groups").select("chat_id").limit(1).execute()
+    except Exception as exc:
+        message = getattr(exc, "message", None) or str(exc)
+        errors["groups"] = str(message)[:300]
+
+    def scoped(table: str, column: str, build):
+        if not chat_ids:
+            return 0
+        return _soft_count(lambda: build(db().table(table).select("id").in_(column, chat_ids)), table, errors)
+
+    deletions_due = scoped(
+        "pending_deletions", "chat_id",
+        lambda q: q.lte("delete_at", now.isoformat()).limit(500).execute().data)
+    deletions_queued = scoped(
+        "pending_deletions", "chat_id",
+        lambda q: q.limit(1000).execute().data)
+    captchas_expired = scoped(
+        "captcha_sessions", "chat_id",
+        lambda q: q.eq("status", "pending").lte("expires_at", now.isoformat()).limit(500).execute().data)
+    mutes_expired = scoped(
+        "mutes", "chat_id",
+        lambda q: q.eq("is_active", True).lte("mute_until", now.isoformat()).limit(500).execute().data)
+
+    posts_due = 0
+    if channel_ids:
+        posts_due = _soft_count(
+            lambda: db().table("scheduled_posts").select("id")
+            .in_("channel_id", channel_ids).eq("status", "pending")
+            .lte("scheduled_at", now.isoformat()).limit(500).execute().data,
+            "scheduled_posts", errors)
+
+    lockdowns_stale = _stale_lockdowns(group_rows)
+    cron_secret = bool(os.getenv("CRON_SECRET"))
+    webhook_secret = bool(os.getenv("WEBHOOK_SECRET") or BOT_TOKEN)
+
+    warnings = []
+    if not cron_secret:
+        warnings.append({
+            "level": "error",
+            "title": "CRON_SECRET is not set",
+            "detail": "Both cleanup endpoints answer 403, so nothing that runs on a "
+                      "timer can ever work: no auto-delete, no scheduled posts, no "
+                      "CAPTCHA expiry, no mute expiry, no lockdown release.",
+        })
+    if deletions_due:
+        warnings.append({
+            "level": "warn",
+            "title": f"{deletions_due} message(s) waiting to be deleted",
+            "detail": "Auto-delete saves rows in pending_deletions and waits for "
+                      "/run-cleanup to remove them. Non-zero means the job is not "
+                      "running (or the schedule is too slow).",
+        })
+    if posts_due:
+        warnings.append({
+            "level": "warn",
+            "title": f"{posts_due} scheduled channel post(s) overdue",
+            "detail": "/run-cleanup sends due channel posts. Without it they stay "
+                      "pending forever.",
+        })
+    if captchas_expired:
+        warnings.append({
+            "level": "warn",
+            "title": f"{captchas_expired} CAPTCHA session(s) past their deadline",
+            "detail": "/run-cleanup kicks or restores unverified members when the "
+                      "CAPTCHA timer runs out.",
+        })
+    if mutes_expired:
+        warnings.append({
+            "level": "warn",
+            "title": f"{mutes_expired} mute(s) past their expiry",
+            "detail": "/run-cleanup lifts expired mutes, so these members stay "
+                      "restricted until it runs.",
+        })
+    if lockdowns_stale:
+        warnings.append({
+            "level": "warn",
+            "title": f"{lockdowns_stale} group(s) locked down for over an hour",
+            "detail": "Automatic lockdown release happens inside /run-cleanup.",
+        })
+    if errors:
+        warnings.append({
+            "level": "error",
+            "title": "Some automation tables could not be read",
+            "detail": "Run database/schema.sql in the Supabase SQL editor. "
+                      + "; ".join(f"{k}: {v}" for k, v in errors.items()),
+        })
+    if not warnings:
+        warnings.append({
+            "level": "ok",
+            "title": "No backlog — the cleanup job is keeping up",
+            "detail": "Nothing is waiting to be deleted or sent right now.",
+        })
+
+    return {
+        "status": "ok",
+        "now": now.isoformat(),
+        "groups": len(group_rows),
+        "channels": len(channel_ids),
+        "cron_secret_configured": cron_secret,
+        "webhook_secret_configured": webhook_secret,
+        "backlog": {
+            "deletions_due": deletions_due,
+            "deletions_queued": deletions_queued,
+            "posts_due": posts_due,
+            "captchas_expired": captchas_expired,
+            "mutes_expired": mutes_expired,
+            "lockdowns_stale": lockdowns_stale,
+        },
+        "warnings": warnings,
+    }

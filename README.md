@@ -200,6 +200,50 @@ X-Cron-Secret: <your CRON_SECRET>
 | Cleanup | `https://your-app.vercel.app/run-cleanup` | every 1–5 minutes |
 | Group sweep | `https://your-app.vercel.app/run-group-cleanup` | daily, e.g. 03:00 |
 
+Both URLs are plain GET endpoints on the same domain as the dashboard — no
+query string, no API key in the URL. Replace `your-app.vercel.app` with your
+own deployment host; the **Security audit** page (`/admin`) shows the exact
+absolute URLs for the current deployment with a Copy button, so you never have
+to type the host by hand.
+
+#### Adding a job in cron-job.org, step by step
+
+1. Sign in, **Create cronjob**.
+2. **Title**: `GroupPilot cleanup`.
+3. **URL**: `https://your-app.vercel.app/run-cleanup`.
+4. **Execution schedule**: every 1–5 minutes (the smallest interval the free
+   plan allows). Do not use every second.
+5. **Request method**: `GET`.
+6. Open **Advanced** → **Headers** → add `X-Cron-Secret` with the value of your
+   `CRON_SECRET` environment variable.
+7. Save, then use **Test run**. A working job answers HTTP `200` with
+   `{"status":"ok","deleted_count":0,...}`. A `403` means the header is
+   missing or wrong.
+8. Repeat for `GroupPilot group sweep` → `/run-group-cleanup`, schedule daily
+   at 03:00.
+
+The bot's Telegram webhook is unrelated to these jobs: the app registers
+`https://your-app.vercel.app/webhook/webhook` itself on startup from
+`WEBHOOK_URL`. Point cron-job.org at `/run-cleanup` and `/run-group-cleanup`
+only — never at the Telegram webhook, which expects Telegram's secret token
+header and signed update bodies.
+
+#### Warnings on the Security audit page
+
+`/admin` now calls `GET /api/automation` and lists what is backing up:
+
+- `CRON_SECRET` missing → blocking error, because both endpoints answer `403`.
+- Messages in `pending_deletions` whose `delete_at` has passed → auto-delete is
+  not running.
+- Pending `scheduled_posts` whose `scheduled_at` has passed → scheduled channel
+  posts are stuck.
+- CAPTCHA sessions past `expires_at`, active mutes past `mute_until`, and
+  groups locked down for more than an hour → their timers only advance inside
+  `/run-cleanup`.
+- Any automation table that cannot be read → run `database/schema.sql`.
+
+A healthy panel says `No backlog — the cleanup job is keeping up`.
+
 Use the HTTP **GET** method and expect a JSON body with `"status":"ok"`. An
 `Authorization: Bearer <CRON_SECRET>` header works too, if you prefer it over
 `X-Cron-Secret`.
