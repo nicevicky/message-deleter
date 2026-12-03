@@ -37,7 +37,11 @@ SESSION_SECRET = (
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
 
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
+_SUPABASE_CLIENT = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
+# Writes are filtered by the schema guard so one column the live table does not
+# have yet (PGRST204) or a table that is still missing (PGRST205) can never
+# break a whole page: the known fields are saved and the gap is reported.
+supabase = db_setup.guarded_client(_SUPABASE_CLIENT)
 
 
 def db():
@@ -98,6 +102,25 @@ def db_error(exc: BaseException, label: str = "query") -> HTTPException:
 def soft_query(build, default, label: str):
     """Backwards-compatible alias for optional-table reads."""
     return db_read(build, default, label)
+
+
+def skipped_fields(table: str, payload: dict) -> list:
+    """Fields in ``payload`` that the live table cannot store yet."""
+    if not payload or supabase is None:
+        return []
+    try:
+        return db_setup.GUARD.unsupported_fields(supabase, table, payload)
+    except Exception:
+        return []
+
+
+def with_skipped(result: dict, table: str, requested: dict, skipped: list) -> dict:
+    """Report saved and skipped fields, with the fix when something was skipped."""
+    result["updated"] = [k for k in sorted(requested) if k not in skipped]
+    if skipped:
+        result["skipped"] = skipped
+        result["detail"] = db_setup.setup_instructions(table, skipped[0])
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +333,7 @@ async def update_group(chat_id: int, payload: GroupSettingsUpdate, uid: int = De
     data = {k: v for k, v in data.items() if k in EDITABLE_GROUP_FIELDS}
     if not data:
         raise HTTPException(status_code=400, detail="No editable fields supplied")
+    skipped = skipped_fields("groups", data)
     try:
         db().table("groups").update(data).eq("chat_id", chat_id).execute()
     except Exception as exc:
@@ -322,7 +346,7 @@ async def update_group(chat_id: int, payload: GroupSettingsUpdate, uid: int = De
         }).execute()
     except Exception as exc:
         logger.warning(f"settings audit log skipped: {exc}")
-    return {"status": "ok", "updated": sorted(data.keys())}
+    return with_skipped({"status": "ok"}, "groups", data, skipped)
 
 
 class WordBody(BaseModel):
@@ -486,12 +510,17 @@ async def moderation_action(action: str, body: ModerationAction, uid: int = Depe
         elif action == "unmute":
             db().table("mutes").update({"is_active": False}).eq(
                 "chat_id", body.chat_id).eq("user_id", body.user_id).execute()
+    except Exception as exc:
+        raise db_error(exc) from exc
+    # The audit trail is optional: the Telegram action already succeeded, so a
+    # missing log table must not turn a finished ban into an error page.
+    try:
         db().table("moderation_logs").insert({
             "chat_id": body.chat_id, "actor_id": uid, "target_id": body.user_id,
             "action": action, "reason": reason,
         }).execute()
     except Exception as exc:
-        raise db_error(exc) from exc
+        logger.warning(f"moderation audit log skipped: {exc}")
     return {"status": "ok", "action": action}
 
 
@@ -689,12 +718,14 @@ async def update_channel(
     data = {k: v for k, v in data.items() if k in CHANNEL_EDITABLE_FIELDS}
     if not data:
         raise HTTPException(status_code=400, detail="No editable fields supplied")
+    saved = dict(data)
     data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    skipped = skipped_fields("channel_settings", data)
     try:
         db().table("channel_settings").update(data).eq("channel_id", channel_id).execute()
     except Exception as exc:
         raise db_error(exc) from exc
-    return {"status": "ok", "updated": sorted(k for k in data if k != "updated_at")}
+    return with_skipped({"status": "ok"}, "channel_settings", saved, skipped)
 
 
 @router.get("/channels/{channel_id}/posts")

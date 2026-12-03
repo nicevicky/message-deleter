@@ -242,5 +242,134 @@ class RestProbeTests(unittest.TestCase):
         self.assertIn("automations", report["missing_tables"])
 
 
+# ---------------------------------------------------------------------------
+# Runtime write guard (the fix for PGRST204 / PGRST205 on every page)
+# ---------------------------------------------------------------------------
+class _FakeBuilder:
+    def __init__(self, client, table, columns):
+        self.client, self.table, self.columns = client, table, columns
+
+    def limit(self, _count):
+        return self
+
+    def execute(self):
+        client = self.client
+        client.calls.append((self.table, tuple(self.columns)))
+        if self.table not in client.tables:
+            raise RuntimeError(
+                "{'message': \"Could not find the table 'public.%s' in the "
+                "schema cache\", 'code': 'PGRST205'}" % self.table)
+        for column in self.columns:
+            if column != "*" and column not in client.columns.get(self.table, set()):
+                raise RuntimeError(
+                    "{'message': \"Could not find the '%s' column of '%s' in "
+                    "the schema cache\", 'code': 'PGRST204'}" % (column, self.table))
+        return self.client.result()
+
+    def _write_result(self):
+        return self.client.result()
+
+
+class _FakeTable:
+    def __init__(self, client, name):
+        self.client, self.name = client, name
+
+    def select(self, columns="*"):
+        return _FakeBuilder(self.client, self.name,
+                            [c.strip() for c in str(columns).split(",")])
+
+    def _write(self, method, payload, **_kwargs):
+        builder = _FakeBuilder(self.client, self.name, [])
+        self.client.writes.append((self.name, method, dict(payload)))
+        return builder
+
+    def insert(self, payload, **kwargs):
+        return self._write("insert", payload, **kwargs)
+
+    def upsert(self, payload, **kwargs):
+        return self._write("upsert", payload, **kwargs)
+
+    def update(self, payload, **kwargs):
+        return self._write("update", payload, **kwargs)
+
+
+class _FakeClient:
+    def __init__(self, tables=(), columns=None):
+        self.tables = set(tables)
+        self.columns = {k: set(v) for k, v in (columns or {}).items()}
+        self.calls = []
+        self.writes = []
+
+    def table(self, name):
+        return _FakeTable(self, name)
+
+    def result(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(data=[], count=0)
+
+
+class SchemaGuardTests(unittest.TestCase):
+    def setUp(self):
+        db_setup.reset_guard()
+        self.addCleanup(db_setup.reset_guard)
+
+    def test_drops_only_the_missing_column(self):
+        client = _FakeClient(tables=["groups"], columns={"groups": {"chat_id", "delete_links"}})
+        kept = db_setup.GUARD.filter_payload(
+            client, "groups", {"chat_id": 1, "delete_links": True, "ai_moderation_enabled": True})
+        self.assertEqual(kept, {"chat_id": 1, "delete_links": True})
+
+    def test_missing_table_drops_everything(self):
+        client = _FakeClient(tables=["groups"])
+        self.assertEqual(
+            db_setup.GUARD.filter_payload(client, "moderation_logs", {"chat_id": 1}), {})
+
+    def test_available_columns_are_cached(self):
+        client = _FakeClient(tables=["groups"], columns={"groups": {"chat_id"}})
+        db_setup.GUARD.filter_payload(client, "groups", {"chat_id": 1})
+        first = len(client.calls)
+        db_setup.GUARD.filter_payload(client, "groups", {"chat_id": 2})
+        self.assertEqual(len(client.calls), first)
+
+    def test_missing_table_write_raises_actionable_error(self):
+        raw = _FakeClient(tables=["groups"])
+        client = db_setup.guarded_client(raw)
+        with self.assertRaises(db_setup.MissingSchemaError) as caught:
+            client.table("moderation_logs").insert({"chat_id": 1})
+        self.assertEqual(caught.exception.table, "moderation_logs")
+        self.assertTrue(db_setup.is_missing_table(caught.exception))
+        self.assertEqual(db_setup.missing_table_name(caught.exception), "moderation_logs")
+        self.assertIn("database/schema.sql", str(caught.exception))
+        self.assertEqual(raw.writes, [])
+
+    def test_all_columns_missing_skips_write_without_error(self):
+        raw = _FakeClient(tables=["groups"], columns={"groups": {"chat_id"}})
+        client = db_setup.guarded_client(raw)
+        result = client.table("groups").insert({"other_field": 1}).execute()
+        self.assertEqual(result.data, [])
+        self.assertEqual(raw.writes, [])
+
+    def test_guarded_write_keeps_known_fields(self):
+        raw = _FakeClient(tables=["groups"], columns={"groups": {"chat_id", "lockdown"}})
+        client = db_setup.guarded_client(raw)
+        client.table("groups").update({"chat_id": 5, "lockdown": True,
+                                       "ai_moderation_enabled": True}).execute()
+        self.assertEqual(raw.writes[0][2], {"chat_id": 5, "lockdown": True})
+
+    def test_guarded_client_exposes_rpc(self):
+        raw = _FakeClient(tables=["groups"])
+        raw.rpc = lambda *a, **k: "called"
+        self.assertEqual(db_setup.guarded_client(raw).rpc("x"), "called")
+
+    def test_reset_forgets_the_cache(self):
+        client = _FakeClient(tables=["groups"], columns={"groups": {"chat_id"}})
+        db_setup.GUARD.filter_payload(client, "groups", {"chat_id": 1})
+        db_setup.reset_guard()
+        client.columns["groups"].add("lockdown")
+        self.assertEqual(
+            db_setup.GUARD.filter_payload(client, "groups", {"chat_id": 1, "lockdown": True}),
+            {"chat_id": 1, "lockdown": True})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -57,7 +57,11 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or (
 if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("SUPABASE_URL and SUPABASE_KEY must be configured")
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+_SUPABASE_CLIENT: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+# Every write goes through the schema guard: a column or table the live
+# database does not have yet (PGRST204 / PGRST205) is skipped and reported
+# once instead of failing the whole command or dashboard page.
+supabase = db_setup.guarded_client(_SUPABASE_CLIENT)
 
 
 @asynccontextmanager
@@ -553,6 +557,8 @@ async def upsert_group_member(chat_id, user_id, username=None, first_name=None):
                 "first_name": first_name, "last_active": datetime.now(timezone.utc).isoformat(),
                 "message_count": 1, "joined_at": datetime.now(timezone.utc).isoformat(),
             }).execute()
+    except db_setup.MissingSchemaError as e:
+        logger.debug(f"upsert_group_member skipped: {e}")
     except Exception as e:
         logger.error(f"upsert_group_member: {e}")
 
@@ -872,6 +878,10 @@ async def log_moderation(chat_id, action, actor_id=0, target_id=None, reason=Non
     }
     try:
         supabase.table('moderation_logs').insert(payload).execute()
+    except db_setup.MissingSchemaError as e:
+        # Already reported once by the schema guard; keep the message per
+        # moderation event out of the error log.
+        logger.debug(f"log_moderation skipped: {e}")
     except Exception as e:
         logger.error(f"log_moderation insert: {e}")
     try:
@@ -4413,6 +4423,9 @@ async def db_status(request: Request):
     """
     if not _service_request_ok(request):
         return Response(status_code=403)
+    # A check should also clear the runtime guard so the next write re-probes
+    # instead of reusing a cached "that column is missing" answer.
+    db_setup.reset_guard()
     probe = probe_schema_via_rest()
     incomplete = bool(
         probe["missing_tables"] or probe["missing_columns"] or probe["errors"]
@@ -4438,6 +4451,7 @@ async def run_migration(request: Request):
     """
     if not _service_request_ok(request):
         return Response(status_code=403)
+    db_setup.reset_guard()
     report = probe_schema_via_rest()
     missing = bool(
         report["missing_tables"] or report["missing_columns"] or report["errors"]

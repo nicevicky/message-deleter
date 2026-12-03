@@ -289,9 +289,14 @@
       else payload[key] = el.value;
     });
     try {
-      await GP.api("/api/groups/" + encodeURIComponent(chatId), { method: "PATCH", body: payload });
+      const saved = await GP.api("/api/groups/" + encodeURIComponent(chatId), { method: "PATCH", body: payload });
       state.textContent = "Saved";
-      GP.toast("Settings saved.");
+      if (saved && saved.skipped && saved.skipped.length) {
+        GP.toast("Saved, but the database has no column for: " + saved.skipped.join(", ") +
+          ". Run database/schema.sql in Supabase, then save again.", "error");
+      } else {
+        GP.toast("Settings saved.");
+      }
       setTimeout(function () { state.textContent = ""; }, 2500);
     } catch (error) {
       state.textContent = "";

@@ -19,10 +19,15 @@ to an existing project only adds what is missing.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
 SCHEMA_FILE = BASE_DIR / "database" / "schema.sql"
@@ -54,6 +59,8 @@ def is_missing_table(exc: BaseException) -> bool:
     Covers PostgREST's cached-schema error (PGRST205), PostgreSQL's undefined
     table (42P01) and the matching human-readable messages.
     """
+    if isinstance(exc, MissingSchemaError):
+        return True
     text = f"{type(exc).__name__}: {exc}"
     code = getattr(exc, "code", None) or getattr(exc, "pgcode", None)
     if isinstance(code, str) and code in ("PGRST205", "42P01"):
@@ -67,6 +74,8 @@ _MISSING_TABLE_RE = re.compile(
 
 def missing_table_name(exc: BaseException) -> Optional[str]:
     """Extract the table name from a missing-table error, if it names one."""
+    if isinstance(exc, MissingSchemaError) and exc.table:
+        return exc.table
     if not is_missing_table(exc):
         return None
     match = _MISSING_TABLE_RE.search(str(exc))
@@ -127,7 +136,9 @@ def setup_instructions(table: Optional[str] = None,
     return (
         f"{subject}. Open database/schema.sql in the Supabase dashboard's SQL "
         "editor and run it (it only adds missing tables, columns and indexes). "
-        "Existing tables and rows are never changed."
+        "Existing tables and rows are never changed. If you have already run "
+        "it, PostgREST may still be using a cached schema: run "
+        "NOTIFY pgrst, 'reload schema'; or wait a minute and reload."
     )
 
 
@@ -354,3 +365,245 @@ def schema_status(supabase_url: Optional[str] = None,
             "the Supabase dashboard's SQL editor."
         )
     return probe
+
+
+# ---------------------------------------------------------------------------
+# Runtime write guard
+# ---------------------------------------------------------------------------
+class SchemaGuard:
+    """Remember which tables/columns the live database really has.
+
+    PostgREST validates every column named in an insert/update against its
+    schema cache and refuses the whole statement when one is unknown:
+
+        PGRST204: Could not find the 'ai_moderation_enabled' column of 'groups'
+        PGRST205: Could not find the table 'public.moderation_logs'
+
+    So a single out-of-date column used to break a whole page, even though the
+    other columns were fine. This guard probes each table once, caches what
+    exists for a few minutes, and lets callers drop the unknown fields instead
+    of failing. A missing object is reported once, by name, with the file to
+    run, so the log stays readable.
+    """
+
+    def __init__(self, ttl: float = 300.0):
+        self.ttl = ttl
+        self._lock = threading.RLock()
+        self._tables: Dict[str, tuple] = {}
+        self._columns: Dict[str, tuple] = {}
+        self._reported: set = set()
+
+    def reset(self) -> None:
+        """Forget everything; the next write re-probes the schema."""
+        with self._lock:
+            self._tables.clear()
+            self._columns.clear()
+            self._reported.clear()
+
+    def _report(self, key, message: str) -> None:
+        with self._lock:
+            if key in self._reported:
+                return
+            self._reported.add(key)
+        logger.warning(message)
+
+    def table_exists(self, client, table: str) -> bool:
+        """True when ``public.<table>`` is readable through PostgREST."""
+        table = table.lower()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._tables.get(table)
+        if cached and now - cached[0] < self.ttl:
+            return cached[1]
+        exists = True
+        try:
+            client.table(table).select("*").limit(1).execute()
+        except Exception as exc:
+            if is_missing_table(exc):
+                exists = False
+                self._report(
+                    ("table", table),
+                    f"Schema gap: table public.{table} is missing; its data is "
+                    f"skipped until database/schema.sql is applied. "
+                    f"{setup_instructions(table)}",
+                )
+        with self._lock:
+            self._tables[table] = (now, exists)
+        return exists
+
+    def available_columns(self, client, table: str, wanted) -> set:
+        """Subset of ``wanted`` that ``public.<table>`` actually has.
+
+        What has been verified is cached per table (present and missing
+        columns separately), so a later call that asks about a column nobody
+        has looked at yet probes only that column instead of inheriting the
+        previous answer.
+        """
+        table = table.lower()
+        requested = {str(column).lower() for column in wanted if column}
+        if not requested:
+            return set()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._columns.get(table)
+        fresh = bool(cached and now - cached[0] < self.ttl)
+        missing, present = (cached[1], cached[2]) if fresh else (set(), set())
+        if not self.table_exists(client, table):
+            return set()
+
+        unknown = requested - missing - present
+        if unknown:
+            # Ask about every column not yet ruled out; PostgREST names the
+            # first one it cannot find, so drop it and retry.
+            probing = sorted(requested - missing)
+            removed = set()
+            for _ in range(len(probing) + 1):
+                if not probing:
+                    break
+                try:
+                    client.table(table).select(",".join(probing)).limit(1).execute()
+                    present |= set(probing)
+                    break
+                except Exception as exc:
+                    if not has_schema_gap(exc):
+                        # Not a schema problem (network, permissions): assume
+                        # the columns exist and let the real write report it.
+                        present |= set(probing)
+                        break
+                    column = missing_column_name(exc)
+                    if column and column in probing:
+                        probing.remove(column)
+                        removed.add(column)
+                        continue
+                    if is_missing_table(exc):
+                        with self._lock:
+                            self._tables[table] = (now, False)
+                        return set()
+                    present |= set(probing)
+                    break
+            missing |= removed
+            if removed:
+                names = ", ".join(sorted(removed))
+                self._report(
+                    ("columns", table, tuple(sorted(removed))),
+                    f"Schema gap: public.{table} has no column(s) {names}; "
+                    f"those fields are skipped until database/schema.sql is "
+                    f"applied.",
+                )
+            with self._lock:
+                self._columns[table] = (now, set(missing), set(present))
+
+        return requested - (requested & missing)
+
+    def unsupported_fields(self, client, table: str, payload: Dict[str, Any]) -> List[str]:
+        """Payload keys the live table cannot store, sorted by name."""
+        if not payload:
+            return []
+        available = self.available_columns(client, table, payload.keys())
+        return sorted(key for key in payload if str(key).lower() not in available)
+
+    def filter_payload(self, client, table: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Drop payload keys the live table does not have."""
+        if not payload:
+            return {}
+        available = self.available_columns(client, table, payload.keys())
+        return {
+            key: value for key, value in payload.items()
+            if str(key).lower() in available
+        }
+
+
+class MissingSchemaError(RuntimeError):
+    """A write that cannot be stored because its table does not exist.
+
+    Unlike an unknown column (where the other fields are saved), a missing
+    table means the whole feature would silently do nothing, so the caller is
+    told exactly what to run instead.
+    """
+
+    def __init__(self, table: str, column: Optional[str] = None):
+        self.table = (table or "").lower()
+        self.column = column
+        super().__init__(setup_instructions(table, column))
+
+
+GUARD = SchemaGuard()
+
+
+def reset_guard() -> None:
+    """Force the next write to re-probe the schema (used by /db-status)."""
+    GUARD.reset()
+
+
+class _NoopResult:
+    """What a filtered-to-nothing write returns, so callers keep working."""
+
+    data: list = []
+    count: int = 0
+
+    def execute(self):
+        return self
+
+    def __getattr__(self, _item):
+        return lambda *args, **kwargs: self
+
+
+class _GuardedTable:
+    """Table proxy that never sends a column the live table lacks."""
+
+    def __init__(self, client, name: str):
+        self._client = client
+        self._name = name
+
+    def _write(self, method: str, payload: Dict[str, Any], *args, **kwargs):
+        row = GUARD.filter_payload(self._client, self._name, payload or {})
+        if row:
+            return getattr(self._client.table(self._name), method)(row, *args, **kwargs)
+        if not GUARD.table_exists(self._client, self._name):
+            # The table itself is missing: nothing could be stored, so say so
+            # instead of pretending the write succeeded.
+            raise MissingSchemaError(self._name)
+        # The table exists but none of the supplied columns do: skip the call
+        # so PostgREST never answers PGRST204, and keep callers working.
+        return _NoopResult()
+
+    def insert(self, payload, *args, **kwargs):
+        return self._write("insert", payload, *args, **kwargs)
+
+    def upsert(self, payload, *args, **kwargs):
+        return self._write("upsert", payload, *args, **kwargs)
+
+    def update(self, payload, *args, **kwargs):
+        return self._write("update", payload, *args, **kwargs)
+
+    def select(self, *args, **kwargs):
+        return self._client.table(self._name).select(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        return self._client.table(self._name).delete(*args, **kwargs)
+
+    def __getattr__(self, item):
+        return getattr(self._client.table(self._name), item)
+
+
+class GuardedClient:
+    """Drop-in Supabase client whose writes skip unknown tables/columns."""
+
+    def __init__(self, client):
+        self.raw = client
+
+    def table(self, name: str) -> _GuardedTable:
+        return _GuardedTable(self.raw, name)
+
+    def rpc(self, *args, **kwargs):
+        return self.raw.rpc(*args, **kwargs)
+
+    def __getattr__(self, item):
+        return getattr(self.raw, item)
+
+
+def guarded_client(client):
+    """Wrap a Supabase client so no page can fail on one missing column."""
+    if client is None or isinstance(client, GuardedClient):
+        return client
+    return GuardedClient(client)

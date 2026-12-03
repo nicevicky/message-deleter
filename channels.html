@@ -344,11 +344,16 @@
       welcome_message: document.getElementById("welcome_message").value,
     };
     try {
-      await GP.api("/api/channels/" + encodeURIComponent(currentId), { method: "PATCH", body: payload });
+      const saved = await GP.api("/api/channels/" + encodeURIComponent(currentId), { method: "PATCH", body: payload });
       Object.assign(detail.channel, payload);
       renderDetail();
       state.textContent = "Saved";
-      GP.toast("Channel settings saved.");
+      if (saved && saved.skipped && saved.skipped.length) {
+        GP.toast("Saved, but the database has no column for: " + saved.skipped.join(", ") +
+          ". Run database/schema.sql in Supabase, then save again.", "error");
+      } else {
+        GP.toast("Channel settings saved.");
+      }
       setTimeout(function () { state.textContent = ""; }, 2500);
     } catch (error) {
       state.textContent = "";
