@@ -982,7 +982,7 @@ async def require_group_admin(chat_id, user_id, context, action="settings") -> b
 
 # ── CAPTCHA sessions ─────────────────────────────────────────────────────────
 def _db_retry(label: str, call):
-    """Run a Supabase call, repairing a missing table/column once and retrying."""
+    """Run a Supabase call, naming the exact table/column when the schema is old."""
     try:
         return call()
     except Exception as exc:
@@ -990,10 +990,9 @@ def _db_retry(label: str, call):
             raise
         table = db_setup.missing_table_name(exc) or label
         column = db_setup.missing_column_name(exc)
-        logger.warning(f"Missing schema object during {label} "
-                       f"({table}.{column or '*'}); repairing once")
-        db_setup.repair_once(table)
-        return call()
+        logger.error(f"Missing schema object during {label} "
+                     f"({table}.{column or '*'})")
+        raise RuntimeError(db_setup.setup_instructions(table, column)) from exc
 
 
 async def create_captcha(chat_id, user_id, answer, message_id, timeout) -> bool:
@@ -3455,7 +3454,8 @@ async def start_captcha(chat, user, context, settings):
                 "⚠️ <b>Verification unavailable</b>\n"
                 f"Could not store the CAPTCHA session for user <code>{user.id}</code> "
                 "(database table missing or unreachable). The member was unmuted so "
-                "they are not trapped; run /run-migration or apply database/schema.sql.")
+                "they are not trapped; apply database/schema.sql in the Supabase "
+                "SQL editor.")
             return False
         await log_moderation(chat.id, "captcha_issued", target_id=user.id,
                              metadata={"mode": mode})
@@ -4160,29 +4160,12 @@ async def startup_event():
     global ptb_application
     if ptb_application is not None: return
 
-    # Create any missing tables from database/schema.sql (idempotent, once per
-    # process) so a fresh Supabase project or a newly added table never breaks
-    # the dashboard with PGRST205. No-op unless DATABASE_URL is configured.
-    try:
-        report = db_setup.ensure_schema_if_configured()
-        if report:
-            if report.get("created_tables"):
-                logger.info(f"Schema: created {', '.join(report['created_tables'])}")
-            if report.get("missing_tables"):
-                logger.warning(f"Schema still missing: {', '.join(report['missing_tables'])}")
-            for table, cols in (report.get("missing_columns") or {}).items():
-                logger.warning(f"Schema still missing columns: {table}.{', '.join(cols)}")
-            for err in report.get("errors", [])[:3]:
-                logger.warning(f"Schema statement failed ({err.get('code')}): {err.get('error')}")
-    except Exception as e:
-        logger.warning(f"Automatic schema check skipped: {e}")
-    else:
-        if not db_setup.database_url():
-            logger.warning(
-                "DATABASE_URL is not set — missing tables cannot be created "
-                "automatically. Add the Supabase PostgreSQL URI (or call "
-                "/run-migration with DATABASE_URL configured) so pages stop "
-                "reporting PGRST205 for missing tables.")
+    # The app uses one database endpoint: SUPABASE_URL (+ SUPABASE_KEY). Schema
+    # changes are applied by running database/schema.sql in the Supabase SQL
+    # editor; the REST API cannot execute DDL. GET /db-status reports any gap.
+    if not (SUPABASE_URL and SUPABASE_KEY):
+        logger.error("SUPABASE_URL / SUPABASE_KEY are not set — database reads "
+                     "and writes will fail until they are configured.")
 
     if not TELEGRAM_BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN is not set — bot handlers are disabled "
@@ -4413,7 +4396,7 @@ async def reject_join_api(request: Request):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DATABASE SETUP — /run-migration  (create missing tables, apply migrations)
+# DATABASE SETUP — /db-status and /run-migration  (read-only schema report)
 # ─────────────────────────────────────────────────────────────────────────────
 def probe_schema_via_rest() -> dict:
     """Report missing tables/columns using only the PostgREST REST API."""
@@ -4437,7 +4420,6 @@ async def db_status(request: Request):
     payload = {
         "status": "incomplete" if incomplete else "ok",
         **probe,
-        "database_url_configured": bool(db_setup.database_url()),
     }
     if incomplete:
         payload["detail"] = db_setup.setup_instructions()
@@ -4446,48 +4428,32 @@ async def db_status(request: Request):
 
 @app.api_route("/run-migration", methods=["GET", "POST"])
 async def run_migration(request: Request):
-    """Create every table in database/schema.sql that is missing.
+    """Report which tables/columns still need to be created.
 
-    Protected by CRON_SECRET (X-Cron-Secret header or Bearer token). Safe to
-    call repeatedly: existing tables, indexes, functions and migrations are
-    skipped, and no data is ever dropped.
+    Protected by CRON_SECRET (X-Cron-Secret header or Bearer token). The app
+    has a single database endpoint (SUPABASE_URL) and Supabase's REST API
+    cannot execute DDL, so this endpoint never creates objects itself: it
+    probes the schema and returns the exact tables/columns to add plus the
+    file to run in the Supabase SQL editor.
     """
     if not _service_request_ok(request):
         return Response(status_code=403)
-    if not db_setup.database_url():
-        # No DDL connection: still tell the operator exactly what is missing.
-        probe = probe_schema_via_rest()
-        return JSONResponse(status_code=503, content={
-            "status": "needs_database_url",
-            "detail": db_setup.setup_instructions(),
-            "missing_tables": probe["missing_tables"],
-            "missing_columns": probe["missing_columns"],
-            "errors": probe["errors"],
-            "fix": "Run database/schema.sql in the Supabase SQL editor, or set "
-                   "DATABASE_URL and call this endpoint again.",
-        })
-    try:
-        report = db_setup.ensure_schema()
-    except db_setup.SchemaError as e:
-        return JSONResponse(status_code=503,
-                            content={"status": "error", "detail": str(e)})
-    except Exception as e:  # connection / auth problems
-        logger.error(f"Migration failed: {e}")
-        return JSONResponse(status_code=500,
-                            content={"status": "error", "detail": str(e)})
-    missing_columns = report.get("missing_columns") or {}
+    report = probe_schema_via_rest()
+    missing = bool(
+        report["missing_tables"] or report["missing_columns"] or report["errors"]
+    )
     payload = {
-        "status": "ok" if report.get("ok") else "partial",
-        "applied": report.get("applied", 0),
-        "skipped": report.get("skipped", 0),
-        "created_tables": report.get("created_tables", []),
-        "missing_tables": report.get("missing_tables", []),
-        "missing_columns": missing_columns,
-        "migrations": report.get("migrations", []),
-        "errors": report.get("errors", [])[:5],
+        "status": "incomplete" if missing else "ok",
+        "missing_tables": report["missing_tables"],
+        "missing_columns": report["missing_columns"],
+        "errors": report["errors"],
     }
-    if (report.get("missing_tables") or missing_columns) and not db_setup.database_url():
+    if missing:
         payload["detail"] = db_setup.setup_instructions()
+        payload["fix"] = (
+            "Run database/schema.sql (or the files in database/migrations/) "
+            "in the Supabase dashboard's SQL editor."
+        )
     return payload
 
 

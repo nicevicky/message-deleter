@@ -47,14 +47,13 @@ def db():
 
 
 def _repair_and_retry(build, label: str):
-    """Run a query, repairing missing tables *and columns*, then retry once.
+    """Run a query, turning a missing table/column into an actionable 503.
 
     A missing table (PGRST205 from PostgREST, 42P01 from PostgreSQL) or a
     missing column (PGRST204 / 42703 — the usual symptom when an existing
-    table predates a schema upgrade) is not permanent: when ``DATABASE_URL`` is
-    configured this triggers one idempotent schema run and retries the query,
-    so a project that never applied ``database/schema.sql`` heals itself
-    instead of showing the same error on every page.
+    table predates a schema upgrade) is answered with the exact object to add
+    and the file to run in the Supabase SQL editor. The app talks to Supabase
+    over REST only, so no second PostgreSQL connection is used.
     """
     try:
         return build()
@@ -64,24 +63,10 @@ def _repair_and_retry(build, label: str):
         table = db_setup.missing_table_name(exc) or label
         column = db_setup.missing_column_name(exc)
         logger.warning(f"Missing schema object during {label}: {exc}")
-        if not db_setup.database_url():
-            raise HTTPException(
-                status_code=503,
-                detail=db_setup.setup_instructions(table, column),
-            ) from exc
-        db_setup.repair_once(table)
-        try:
-            return build()
-        except Exception as retry_exc:
-            if db_setup.has_schema_gap(retry_exc):
-                raise HTTPException(
-                    status_code=503,
-                    detail=db_setup.setup_instructions(
-                        db_setup.missing_table_name(retry_exc) or table,
-                        db_setup.missing_column_name(retry_exc) or column,
-                    ),
-                ) from retry_exc
-            raise
+        raise HTTPException(
+            status_code=503,
+            detail=db_setup.setup_instructions(table, column),
+        ) from exc
 
 
 def db_read(build, default, label: str):
@@ -102,7 +87,6 @@ def db_error(exc: BaseException, label: str = "query") -> HTTPException:
     if db_setup.has_schema_gap(exc):
         table = db_setup.missing_table_name(exc) or label
         column = db_setup.missing_column_name(exc)
-        db_setup.repair_once(table)
         return HTTPException(
             status_code=503,
             detail=db_setup.setup_instructions(table, column),

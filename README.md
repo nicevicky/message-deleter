@@ -85,39 +85,31 @@ shared between chats.
 | `SUPABASE_KEY` | yes | Service-role key (never expose) |
 | `WEBHOOK_URL` | yes | Telegram webhook URL |
 | `CRON_SECRET` | yes | Authorises `/run-cleanup`, `/run-migration` and legacy join APIs |
-| `DATABASE_URL` | recommended | PostgreSQL URI; enables creating missing tables |
-| `AUTO_MIGRATE` | no | `1` (default) runs the schema check on startup |
 | `WEBHOOK_SECRET` | no | Explicit webhook secret; derived automatically |
 | `DASHBOARD_SESSION_SECRET` | no | Session signing key; defaults to bot token |
 | `GEMINI_API_KEY` | no | AI copilot, mute reasons and per-group review |
 | `GEMINI_MODEL` | no | Gemini model id; defaults to `gemini-3.8-flash` |
 
-### Database setup — create missing tables automatically
+### Database setup — one URL, applied through the SQL editor
 
-Supabase's REST API cannot run DDL, so creating tables needs a PostgreSQL
-connection. Set `DATABASE_URL` to the **URI** connection string from
-Supabase → Project Settings → Database (session pooler or direct; include the
-database password) and the app can create everything itself:
+The app uses a single database endpoint: `SUPABASE_URL` (with `SUPABASE_KEY`).
+There is no second PostgreSQL connection string and no local database driver.
+Supabase's REST API can read and write rows but cannot run DDL, so schema
+changes are applied once, by hand:
 
-* **On startup** — `AUTO_MIGRATE=1` (the default) makes the first request after
-a cold start run the check once per process.
-* **On demand** — call `/run-migration` with the cron secret:
+1. Open the Supabase dashboard → **SQL editor**.
+2. Paste `database/schema.sql` and run it. It only adds missing tables,
+   columns, indexes and functions, so it is safe on a live project.
+3. Ask the app what it thinks is missing at any time:
 
   ```bash
+  curl -s "https://your-app.vercel.app/db-status" -H "X-Cron-Secret: $CRON_SECRET"
   curl -s "https://your-app.vercel.app/run-migration" -H "X-Cron-Secret: $CRON_SECRET"
   ```
 
-  It returns `created_tables`, `missing_tables`, `missing_columns` (table →
-  columns), `migrations` and any statement errors. Without `DATABASE_URL` it
-  answers `503 needs_database_url` with the exact missing tables/columns found
-  through the REST API, so you still know what to fix.
-* **Locally** —
-
-  ```bash
-  python db_setup.py            # create missing tables + apply new migrations
-  python db_setup.py --status   # only report what exists / what is missing
-  python db_setup.py --file database/schema.sql
-  ```
+Both endpoints are read-only reports: `missing_tables`, `missing_columns`
+(table → columns) and per-table errors, plus the file to run. A `status: ok`
+means the database matches `database/schema.sql`.
 
 Every statement is idempotent (`create table if not exists`, `add column if
 not exists`), so **existing tables and rows are never touched** — only missing
@@ -139,12 +131,11 @@ the bot's `ON CONFLICT` upserts need (`join_requests`, `force_sub`,
 `42P10 there is no unique or exclusion constraint matching the ON CONFLICT
 specification`.
 
-The schema check also runs lazily: if any dashboard or bot query reports a
-missing table (`PGRST205` / `42P01`) **or a missing column** (`PGRST204` /
-`42703`), the app runs the schema once and retries the query. Optional reads
-such as `group_stats_daily` degrade to empty analytics instead of failing a
-page, and writes return an actionable message naming the table/column and the
-fix instead of the raw PostgREST payload.
+When a dashboard or bot query reports a missing table (`PGRST205` / `42P01`)
+**or a missing column** (`PGRST204` / `42703`), the app returns an actionable
+message naming the table/column and the fix instead of the raw PostgREST
+payload. Optional reads such as `group_stats_daily` degrade to empty analytics
+instead of failing a page.
 
 To see exactly what your database is missing without changing anything:
 
@@ -157,9 +148,8 @@ It probes every expected table through the REST API and returns
 the database matches `database/schema.sql` exactly.
 
 On Vercel, `vercel.json` bundles `database/**` with the Python function
-(`includeFiles`), so `schema.sql` and the migrations are available at runtime.
-If `DATABASE_URL` is unset the rest of the app keeps working, but missing
-tables can only be reported, never created — add the URI and redeploy.
+(`includeFiles`), so `schema.sql` and the migrations ship with the app for
+reference and for the `/db-status` report.
 
 ### Telegram webhook setup
 

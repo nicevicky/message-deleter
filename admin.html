@@ -36,7 +36,7 @@
         <ul class="small muted" style="margin:8px 0 0;padding-left:18px;line-height:1.9">
           <li>Set <span class="mono">WEBHOOK_SECRET</span> or rely on the automatic bot-token-derived secret.</li>
           <li>Set <span class="mono">CRON_SECRET</span> and schedule <span class="mono">/run-cleanup</span> from cron-job.org every 1–5 minutes with an <span class="mono">X-Cron-Secret</span> header. Vercel Hobby cron is not supported.</li>
-          <li>Set <span class="mono">DATABASE_URL</span> (Supabase → Database → Connection string) so missing tables are created automatically, or run <span class="mono">database/schema.sql</span> in the SQL editor.</li>
+          <li>Run <span class="mono">database/schema.sql</span> in the Supabase SQL editor after upgrades; <span class="mono">/db-status</span> reports any missing table or column.</li>
           <li>Keep the Supabase service-role key server-side only; run RLS lockdown SQL.</li>
           <li>Configure <span class="mono">GEMINI_API_KEY</span> only if AI review is wanted.</li>
           <li>Verify every group shows “Bot is admin” and a log channel is set.</li>

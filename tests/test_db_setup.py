@@ -1,4 +1,4 @@
-"""Unit tests for the idempotent schema runner (no database required)."""
+"""Unit tests for the REST-only schema diagnostics (no database required)."""
 
 import unittest
 from pathlib import Path
@@ -72,19 +72,10 @@ class MissingTableTests(unittest.TestCase):
     def test_setup_instructions_are_actionable(self):
         message = db_setup.setup_instructions("scheduled_posts")
         self.assertIn("scheduled_posts", message)
-        self.assertIn("DATABASE_URL", message)
-        self.assertIn("/run-migration", message)
+        self.assertIn("database/schema.sql", message)
+        self.assertIn("SQL editor", message)
+        self.assertNotIn("DATABASE_URL", message)
         self.assertNotIn("PGRST205", message)
-
-    def test_repair_is_a_noop_without_database_url(self):
-        import os
-        original = {name: os.environ.pop(name, None) for name in db_setup._URL_VARS}
-        try:
-            self.assertFalse(db_setup.repair_once("groups"))
-        finally:
-            for name, value in original.items():
-                if value is not None:
-                    os.environ[name] = value
 
 
 class ExpectedTablesTests(unittest.TestCase):
@@ -239,21 +230,16 @@ class RestProbeTests(unittest.TestCase):
                     os.environ[key] = value
         self.assertIn("config", report["errors"])
 
+    def test_schema_status_reports_the_fix(self):
+        report = db_setup.schema_status("http://127.0.0.1:9", "key", timeout=2)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["status"], "incomplete")
+        self.assertIn("database/schema.sql", report["detail"])
 
-class DatabaseUrlTests(unittest.TestCase):
-    def test_normalises_postgres_scheme(self):
-        url = db_setup.database_url("postgres://u:p@host:5432/db")
-        self.assertTrue(url.startswith("postgresql://"))
-
-    def test_drops_pooler_hints(self):
-        url = db_setup.database_url(
-            "postgresql://u:p@host:6543/db?sslmode=require&pgbouncer=true")
-        self.assertIn("sslmode=require", url)
-        self.assertNotIn("pgbouncer", url)
-
-    def test_bad_scheme_is_rejected(self):
-        with self.assertRaises(db_setup.SchemaError):
-            db_setup.database_url("mysql://user:pass@host/db")
+    def test_schema_status_ok_when_reachable(self):
+        report = db_setup.schema_status(self.url, "test-key", timeout=5)
+        self.assertFalse(report["ok"])  # the fake server has deliberate gaps
+        self.assertIn("automations", report["missing_tables"])
 
 
 if __name__ == "__main__":
