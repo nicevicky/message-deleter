@@ -100,6 +100,11 @@ _MEMBERSHIP_TTL  = 90
 _SETTINGS_TTL    = 20
 _seen_updates: "OrderedDict[int, float]" = OrderedDict()
 _SEEN_LIMIT = 5000
+_linked_chat_cache: dict = {}
+_LINKED_CHAT_TTL = 300
+
+# Telegram posts on behalf of anonymous group admins as this bot account.
+ANONYMOUS_ADMIN_ID = 1087968824
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -179,15 +184,44 @@ def is_forwarded_or_channel_message(message) -> bool:
     return is_forwarded_message(message) or is_channel_sender(message)
 
 
-async def channel_sender_is_group_admin(message, chat, context) -> bool:
-    """A channel may only speak in a group when it is an admin of that group.
+async def get_linked_channel_id(chat, context) -> int:
+    """Return the channel linked to a group, cached for a few minutes.
 
-    Telegram enforces this for anonymous admins, but a linked channel or a
-    stale/forged update can still carry ``sender_chat``. Confirm it against
-    the live administrator list before trusting the message.
+    ``linked_chat_id`` is only present on ``getChat`` results, not reliably on
+    the ``chat`` embedded in an update, so it is fetched once and cached.
+    """
+    direct = int(getattr(chat, "linked_chat_id", 0) or 0)
+    if direct:
+        return direct
+    now = time.monotonic()
+    cached = _linked_chat_cache.get(chat.id)
+    if cached and now - cached[1] < _LINKED_CHAT_TTL:
+        return cached[0]
+    value = 0
+    try:
+        full = await context.bot.get_chat(chat.id)
+        value = int(getattr(full, "linked_chat_id", 0) or 0)
+    except Exception as e:
+        logger.debug(f"get_linked_channel_id {chat.id}: {e}")
+    _linked_chat_cache[chat.id] = (value, now)
+    return value
+
+
+async def channel_sender_is_group_admin(message, chat, context) -> bool:
+    """A channel may speak in a group when it is linked to it or is an admin.
+
+    Telegram does **not** list a linked channel in ``getChatAdministrators``
+    (that method returns users only), which is why checking the admin list
+    alone falsely blocked a channel that the group already trusts. Automatic
+    forwards from the linked channel are accepted directly, and the live
+    admin list remains as a fallback for any other channel sender.
     """
     channel_id = sender_channel_id(message)
     if not channel_id or channel_id == chat.id:
+        return True
+    if getattr(message, "is_automatic_forward", False):
+        return True
+    if channel_id == await get_linked_channel_id(chat, context):
         return True
     try:
         member = await context.bot.get_chat_member(chat.id, channel_id)
@@ -265,6 +299,11 @@ async def get_group_settings(chat_id: int):
 
 
 async def is_user_admin(chat_id: int, user_id: int, context) -> bool:
+    # Anonymous admins act as GroupAnonymousBot; Telegram controls that id, so
+    # treating it as an administrator of the chat is safe and keeps their
+    # buttons and commands working.
+    if int(user_id or 0) == ANONYMOUS_ADMIN_ID:
+        return True
     try:
         m = await context.bot.get_chat_member(chat_id, user_id)
         return m.status in [ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER]
@@ -942,22 +981,40 @@ async def require_group_admin(chat_id, user_id, context, action="settings") -> b
 
 
 # ── CAPTCHA sessions ─────────────────────────────────────────────────────────
-async def create_captcha(chat_id, user_id, answer, message_id, timeout):
-    now = datetime.now(timezone.utc)
+def _db_retry(label: str, call):
+    """Run a Supabase call, creating a missing table once and retrying."""
     try:
-        supabase.table('captcha_sessions').upsert({
-            "chat_id": chat_id, "user_id": user_id, "answer": answer,
-            "message_id": message_id, "attempts": 0, "status": "pending",
-            "created_at": now.isoformat(),
-            "expires_at": (now + timedelta(seconds=int(timeout))).isoformat(),
-        }, on_conflict='chat_id,user_id').execute()
+        return call()
+    except Exception as exc:
+        if not db_setup.is_missing_table(exc):
+            raise
+        table = db_setup.missing_table_name(exc) or label
+        logger.warning(f"Missing table {table} during {label}; repairing once")
+        db_setup.repair_once(table)
+        return call()
+
+
+async def create_captcha(chat_id, user_id, answer, message_id, timeout) -> bool:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "chat_id": chat_id, "user_id": user_id, "answer": answer,
+        "message_id": message_id, "attempts": 0, "status": "pending",
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(seconds=int(timeout))).isoformat(),
+    }
+    try:
+        _db_retry("captcha_sessions", lambda: supabase.table(
+            'captcha_sessions').upsert(payload, on_conflict='chat_id,user_id').execute())
+        return True
     except Exception as e:
         logger.error(f"create_captcha: {e}")
+        return False
 
 
 async def get_captcha(chat_id, user_id):
     try:
-        r = supabase.table('captcha_sessions').select("*").eq('chat_id', chat_id).eq('user_id', user_id).execute()
+        r = _db_retry("captcha_sessions", lambda: supabase.table('captcha_sessions')
+                      .select("*").eq('chat_id', chat_id).eq('user_id', user_id).execute())
         return r.data[0] if r.data else None
     except Exception as e:
         logger.error(f"get_captcha: {e}"); return None
@@ -965,18 +1022,42 @@ async def get_captcha(chat_id, user_id):
 
 async def set_captcha_status(chat_id, user_id, status):
     try:
-        supabase.table('captcha_sessions').update({"status": status}).eq('chat_id', chat_id).eq('user_id', user_id).execute()
+        _db_retry("captcha_sessions", lambda: supabase.table('captcha_sessions')
+                  .update({"status": status}).eq('chat_id', chat_id)
+                  .eq('user_id', user_id).execute())
     except Exception as e:
         logger.error(f"set_captcha_status: {e}")
 
 
 async def get_expired_captchas():
     try:
-        r = supabase.table('captcha_sessions').select("*").eq('status', 'pending').lte(
-            'expires_at', datetime.now(timezone.utc).isoformat()).limit(100).execute()
+        r = _db_retry("captcha_sessions", lambda: supabase.table('captcha_sessions')
+                      .select("*").eq('status', 'pending')
+                      .lte('expires_at', datetime.now(timezone.utc).isoformat())
+                      .limit(100).execute())
         return r.data or []
     except Exception as e:
         logger.error(f"get_expired_captchas: {e}"); return []
+
+
+def _captcha_deadline(session: dict):
+    """Parse ``expires_at`` defensively; None means "cannot prove expiry"."""
+    value = (session or {}).get("expires_at")
+    if isinstance(value, datetime):
+        deadline = value
+    else:
+        try:
+            deadline = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        except (TypeError, ValueError):
+            return None
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    return deadline
+
+
+def captcha_is_expired(session: dict) -> bool:
+    deadline = _captcha_deadline(session)
+    return bool(deadline and datetime.now(timezone.utc) >= deadline)
 
 
 _automation_cache: dict = {}
@@ -3277,11 +3358,18 @@ FULL_PERMISSIONS = ChatPermissions(
     can_send_documents=True, can_send_audios=True, can_send_voice_notes=True,
     can_send_video_notes=True, can_send_polls=True)
 
+# Typed-code verification must let the member actually type the code; all media
+# stays blocked and every message they send is consumed by the verifier.
+TEXT_ONLY_PERMISSIONS = ChatPermissions(
+    can_send_messages=True, can_send_photos=False, can_send_videos=False,
+    can_send_documents=False, can_send_audios=False, can_send_voice_notes=False,
+    can_send_video_notes=False, can_send_polls=False)
 
-async def restrict_member(chat_id, user_id, seconds: int = 0):
+
+async def restrict_member(chat_id, user_id, seconds: int = 0, permissions=None):
     until = int(time.time()) + seconds if seconds and seconds > 0 else 0
     await ptb_application.bot.restrict_chat_member(
-        chat_id, user_id, MUTED_PERMISSIONS, until_date=until)
+        chat_id, user_id, permissions or MUTED_PERMISSIONS, until_date=until)
 
 
 async def restore_member(chat_id, user_id):
@@ -3332,7 +3420,13 @@ async def start_captcha(chat, user, context, settings):
     mode = settings.get('captcha_mode', 'button')
     timeout = int(settings.get('captcha_timeout', 120) or 120)
     try:
-        await restrict_member(chat.id, user.id)
+        # Text mode needs send permission, otherwise the member is muted and can
+        # never type the code. Media stays blocked; bad text is deleted.
+        if mode == 'text':
+            await restrict_member(
+                chat.id, user.id, permissions=TEXT_ONLY_PERMISSIONS)
+        else:
+            await restrict_member(chat.id, user.id)
     except Exception as e:
         logger.error(f"captcha restrict: {e}")
         return False
@@ -3342,7 +3436,25 @@ async def start_captcha(chat, user, context, settings):
             f"👋 {user.mention_html()}, welcome to <b>{esc(chat.title)}</b>.\n\n"
             f"{question}\n\n<i>Verification expires in {timeout}s.</i>",
             parse_mode='HTML', reply_markup=kb)
-        await create_captcha(chat.id, user.id, answer, msg.message_id, timeout)
+        stored = await create_captcha(chat.id, user.id, answer, msg.message_id, timeout)
+        if not stored:
+            # Never leave a member muted in front of a challenge whose answer was
+            # not saved; that is what produced "verification expired" on tap.
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            try:
+                await restore_member(chat.id, user.id)
+            except Exception:
+                pass
+            await alert_admins(
+                chat,
+                "⚠️ <b>Verification unavailable</b>\n"
+                f"Could not store the CAPTCHA session for user <code>{user.id}</code> "
+                "(database table missing or unreachable). The member was unmuted so "
+                "they are not trapped; run /run-migration or apply database/schema.sql.")
+            return False
         await log_moderation(chat.id, "captcha_issued", target_id=user.id,
                              metadata={"mode": mode})
         return True
@@ -3368,12 +3480,20 @@ async def captcha_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("This verification is not for you.", show_alert=True)
         return
     session = await get_captcha(chat_id, user_id)
-    if not session or session.get('status') != 'pending':
-        await q.answer("Verification already completed or expired.", show_alert=True)
+    if not session:
+        await q.answer(
+            "No active verification was found for you. Ask an admin to re-issue it.",
+            show_alert=True)
         return
-    if datetime.now(timezone.utc) > datetime.fromisoformat(session['expires_at'].replace('Z', '+00:00')):
+    if session.get('status') == 'passed':
+        await q.answer("You are already verified ✅", show_alert=True)
+        return
+    if session.get('status') != 'pending':
+        await q.answer("This verification is no longer active.", show_alert=True)
+        return
+    if captcha_is_expired(session):
         await set_captcha_status(chat_id, user_id, "expired")
-        await q.answer("Verification expired.", show_alert=True)
+        await q.answer("Verification expired. Ask an admin to re-issue it.", show_alert=True)
         return
     if answer.lower() != str(session['answer']).lower():
         attempts = int(session.get('attempts', 0)) + 1
@@ -3424,7 +3544,7 @@ async def captcha_text_check(message, settings, context) -> bool:
     session = await get_captcha(message.chat.id, message.from_user.id)
     if not session or session.get('status') != 'pending':
         return False
-    if datetime.now(timezone.utc) > datetime.fromisoformat(session['expires_at'].replace('Z', '+00:00')):
+    if captcha_is_expired(session):
         await set_captcha_status(message.chat.id, message.from_user.id, "expired")
         return False
     try:
@@ -3442,8 +3562,32 @@ async def captcha_text_check(message, settings, context) -> bool:
         await send_welcome_message(message.chat, message.from_user, context, settings)
         await log_moderation(message.chat.id, "captcha_passed", target_id=message.from_user.id)
     else:
-        await message.chat.send_message(
-            f"❌ {message.from_user.mention_html()} wrong code. Try again.", parse_mode='HTML')
+        attempts = int(session.get('attempts', 0)) + 1
+        try:
+            _db_retry("captcha_sessions", lambda: supabase.table('captcha_sessions')
+                      .update({"attempts": attempts})
+                      .eq('chat_id', message.chat.id)
+                      .eq('user_id', message.from_user.id).execute())
+        except Exception:
+            pass
+        if attempts >= 3:
+            await set_captcha_status(message.chat.id, message.from_user.id, "failed")
+            try:
+                await context.bot.ban_chat_member(
+                    message.chat.id, message.from_user.id,
+                    until_date=int(time.time()) + 3600)
+            except Exception:
+                pass
+            await log_moderation(message.chat.id, "captcha_failed",
+                                 target_id=message.from_user.id,
+                                 metadata={"attempts": attempts})
+            await message.chat.send_message(
+                f"❌ {message.from_user.mention_html()} used all verification attempts "
+                "and was removed for one hour.", parse_mode='HTML')
+        else:
+            await message.chat.send_message(
+                f"❌ {message.from_user.mention_html()} wrong code. "
+                f"{3 - attempts} attempt(s) left.", parse_mode='HTML')
     return True
 
 
@@ -3538,10 +3682,11 @@ def contains_link_in_caption(caption: str, caption_entities: list) -> bool:
 async def delete_group_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Keep group chats clean: remove bot commands once they are dispatched.
 
-    Runs in handler group -1, so the command message is deleted before the
-    command handler replies; the update object still carries the text. When
-    the bot lacks Delete Messages rights the delete fails quietly and the
-    command still works.
+    Runs in handler group 1 — *after* the command handlers in group 0. Deleting
+    in group -1 removed the message before the handler replied, so every reply
+    failed with "message to reply not found" and commands looked broken. With
+    the cleanup last, the reply lands and only the command message disappears.
+    When the bot lacks Delete Messages rights the delete fails quietly.
     """
     message = getattr(update, "message", None)
     if not message or not message.text or not message.text.startswith("/"):
@@ -3603,7 +3748,7 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Exempt check
     is_admin_or_exempt = False
     if message.sender_chat and message.sender_chat.id == chat.id:          is_admin_or_exempt = True
-    elif message.from_user and message.from_user.id == 1087968824:         is_admin_or_exempt = True
+    elif message.from_user and message.from_user.id == ANONYMOUS_ADMIN_ID:  is_admin_or_exempt = True
     elif message.sender_chat and message.sender_chat.type == ChatType.CHANNEL: is_admin_or_exempt = True
     else:
         try:
@@ -4107,14 +4252,16 @@ async def startup_event():
         (filters.StatusUpdate.NEW_CHAT_MEMBERS | filters.StatusUpdate.LEFT_CHAT_MEMBER) & gf,
         handle_service_messages))
 
-    # Command hygiene: delete commands after dispatch (runs before commands)
+    # Command hygiene: delete the command message after the command has run,
+    # so replies still have a message to attach to.
     ptb_application.add_handler(
-        MessageHandler(filters.COMMAND & gf, delete_group_command), group=-1)
+        MessageHandler(filters.COMMAND & gf, delete_group_command), group=1)
 
-    # Group message moderation
+    # Group message moderation. Commands are handled above and must not also be
+    # moderated as chat text (that could delete or warn on the command itself).
     ptb_application.add_handler(MessageHandler(filters.PHOTO       & gf, check_message))
     ptb_application.add_handler(MessageHandler(filters.Sticker.ALL & gf, check_message))
-    ptb_application.add_handler(MessageHandler(filters.TEXT        & gf, check_message))
+    ptb_application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & gf, check_message))
 
     try:
         await ptb_application.initialize()

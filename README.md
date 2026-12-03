@@ -232,8 +232,15 @@ schedule posts from the channel menu.
   group — enable Telegram's native **Restrict saving content** (Group Info →
   Group Type) for that; the Bot API exposes no method for it.
 - **Channel senders:** a message whose `sender_chat` is a channel is accepted
-  only when that channel is listed in the group's live administrator list.
+  when it is the group's **linked channel** (automatic forwards included) or a
+  channel that the live administrator list reports as an admin. Telegram does
+  not include a linked channel in `getChatAdministrators`, so the previous
+  admin-list-only check wrongly deleted every post from a linked channel.
   Anything else is deleted and logged as `channel_message_blocked`.
+- **Anonymous admins:** the reserved GroupAnonymousBot identity is recognised
+  for commands and inline buttons, so anonymous group admins keep full access.
+- **Command cleanup:** group commands are deleted *after* the command runs, so
+  replies still have a message to attach to; text moderation ignores commands.
 - **Command hygiene:** `/commands` sent in a group are deleted after dispatch
   (`delete_commands`, on by default), so the chat stays clean; the bot needs
   Delete Messages rights for this and fails quietly without them.
@@ -242,8 +249,12 @@ schedule posts from the channel menu.
 - **Anti-raid:** per-chat join-rate window; crossing the threshold enables
   lockdown, bans the triggering joiner for one hour and alerts admins.
   Lockdown lifts automatically after one hour or via `/lockdown off`.
-- **CAPTCHA:** button, math or typed-code mode; mutes the joiner, expires after
-  the configured timeout, three wrong answers remove the member.
+- **CAPTCHA:** button, math or typed-code mode. Button/math joiners are muted;
+  typed-code joiners keep text permission (otherwise they could never type the
+  code) while media stays blocked and every attempt is consumed. Sessions are
+  written before the challenge is shown; if the database cannot store one, the
+  member is unmuted and admins are alerted instead of leaving a dead button.
+  Expiry parsing is defensive, and three wrong answers remove the member.
 - **Logging:** every moderation event is stored in `moderation_logs` and mirrored
   to the group's configured log channel.
 - **Authorization:** every inline button that changes configuration verifies a

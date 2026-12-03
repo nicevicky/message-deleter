@@ -298,3 +298,190 @@ dialog.modal::backdrop { background: rgba(3, 8, 12, .62); backdrop-filter: blur(
 .form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: end; }
 @media (max-width: 960px) { .form-grid { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 560px) { .form-grid { grid-template-columns: 1fr; } }
+
+/* ── 2026 liquid-glass layer ─────────────────────────────────────────────── */
+:root {
+  --glass: color-mix(in srgb, var(--surface) 64%, transparent);
+  --glass-soft: color-mix(in srgb, var(--surface) 42%, transparent);
+  --glass-border: rgba(255, 255, 255, .14);
+  --glass-highlight: rgba(255, 255, 255, .20);
+  --glass-shadow: 0 28px 64px -24px rgba(0, 0, 0, .78);
+}
+[data-theme="light"] {
+  --glass-border: rgba(18, 32, 44, .10);
+  --glass-highlight: rgba(255, 255, 255, .88);
+  --glass-shadow: 0 22px 48px -24px rgba(18, 32, 44, .32);
+}
+
+/* Animated aurora field behind the whole console. */
+body {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(900px 620px at 8% -12%, color-mix(in srgb, var(--primary) 26%, transparent), transparent 70%),
+    radial-gradient(820px 620px at 92% 4%, color-mix(in srgb, var(--accent) 24%, transparent), transparent 72%),
+    radial-gradient(760px 700px at 55% 112%, color-mix(in srgb, #a855f7 20%, transparent), transparent 70%);
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+  animation: aurora-drift 26s ease-in-out infinite alternate;
+}
+[data-theme="light"] body {
+  background-image:
+    radial-gradient(900px 620px at 8% -12%, color-mix(in srgb, var(--primary) 16%, transparent), transparent 70%),
+    radial-gradient(820px 620px at 92% 4%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 72%),
+    radial-gradient(760px 700px at 55% 112%, color-mix(in srgb, #a855f7 10%, transparent), transparent 70%);
+}
+@keyframes aurora-drift {
+  0%   { background-position: 0 0, 0 0, 0 0; }
+  50%  { background-position: 3% 2%, -2% 3%, 2% -2%; }
+  100% { background-position: -2% 3%, 3% -1%, -3% 2%; }
+}
+
+/* Frosted shell surfaces. */
+.sidebar {
+  background: linear-gradient(180deg, var(--glass), var(--glass-soft));
+  border-right: 1px solid var(--glass-border);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  backdrop-filter: blur(24px) saturate(160%);
+  box-shadow: inset -1px 0 0 var(--glass-highlight), 24px 0 60px -46px rgba(0, 0, 0, .9);
+}
+.topbar {
+  background: var(--glass);
+  border-bottom: 1px solid var(--glass-border);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  backdrop-filter: blur(24px) saturate(160%);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 18px 40px -34px rgba(0, 0, 0, .9);
+}
+.mobile-nav {
+  background: var(--glass);
+  border-top: 1px solid var(--glass-border);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  backdrop-filter: blur(24px) saturate(160%);
+}
+@media (max-width: 960px) {
+  .mobile-nav { background: var(--glass); }
+}
+
+/* Glass cards with a depth edge and inner highlight. */
+.card, .stat, .auth-card, dialog.modal {
+  background: linear-gradient(150deg,
+    color-mix(in srgb, var(--surface) 80%, transparent),
+    color-mix(in srgb, var(--surface) 46%, transparent));
+  border: 1px solid var(--glass-border);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight),
+              inset 0 -1px 0 rgba(0, 0, 0, .16);
+}
+.stat { transition: transform .25s ease, box-shadow .25s ease; }
+.stat:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 36px 80px -30px rgba(0, 0, 0, .85),
+              inset 0 1px 0 var(--glass-highlight), inset 0 -1px 0 rgba(0, 0, 0, .16);
+}
+
+/* 3D navigation icons on a glass disc. */
+.nav a { gap: 12px; padding: 7px 9px; }
+.nav a .ico,
+.mobile-nav a .ico {
+  width: 32px; height: 32px; border-radius: 11px;
+  display: grid; place-items: center; flex: 0 0 auto; color: var(--text);
+  background:
+    linear-gradient(155deg, rgba(255, 255, 255, .30), rgba(255, 255, 255, .03) 44%, rgba(0, 0, 0, .24)),
+    linear-gradient(140deg,
+      color-mix(in srgb, var(--primary) 30%, var(--surface-2)),
+      color-mix(in srgb, var(--accent) 28%, var(--surface)));
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, .55),
+              inset 0 -2px 3px rgba(0, 0, 0, .38),
+              0 8px 16px -6px rgba(0, 0, 0, .60);
+  transform: perspective(160px) rotateX(8deg);
+  transition: transform .2s ease, box-shadow .2s ease, background .2s ease;
+}
+.nav a .ico svg,
+.mobile-nav a .ico svg {
+  width: 17px; height: 17px;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .40));
+}
+.nav a:hover .ico {
+  transform: perspective(160px) rotateX(0deg) translateY(-2px) scale(1.05);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, .65),
+              inset 0 -2px 3px rgba(0, 0, 0, .34),
+              0 12px 22px -7px rgba(0, 0, 0, .65);
+}
+.nav a.active .ico {
+  background:
+    linear-gradient(155deg, rgba(255, 255, 255, .45), rgba(255, 255, 255, .08) 42%, rgba(0, 0, 0, .18)),
+    linear-gradient(140deg, var(--primary), var(--accent));
+  color: var(--primary-ink);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 40%, transparent),
+              0 10px 24px -8px color-mix(in srgb, var(--primary) 70%, transparent),
+              inset 0 1px 1px rgba(255, 255, 255, .60),
+              inset 0 -2px 3px rgba(0, 0, 0, .30);
+}
+.mobile-nav a .ico { width: 27px; height: 27px; border-radius: 9px; }
+.mobile-nav a .ico svg { width: 15px; height: 15px; }
+
+/* Floating 3D brand / auth marks. */
+.brand-mark, .auth-mark {
+  background:
+    radial-gradient(circle at 30% 22%, rgba(255, 255, 255, .78), transparent 44%),
+    linear-gradient(150deg, var(--primary), var(--accent));
+  box-shadow: inset 0 2px 3px rgba(255, 255, 255, .55),
+              inset 0 -6px 12px rgba(0, 0, 0, .35),
+              0 14px 30px -10px color-mix(in srgb, var(--primary) 65%, transparent);
+  transform: perspective(200px) rotateX(8deg) rotateY(-6deg);
+  animation: mark-float 7s ease-in-out infinite;
+}
+@keyframes mark-float {
+  50% { transform: perspective(200px) rotateX(2deg) rotateY(5deg) translateY(-3px); }
+}
+
+/* Raised buttons and tabs. */
+.btn {
+  background: linear-gradient(180deg,
+    color-mix(in srgb, var(--surface-2) 84%, transparent),
+    color-mix(in srgb, var(--surface-2) 60%, transparent));
+  box-shadow: inset 0 1px 0 var(--glass-highlight),
+              0 8px 18px -12px rgba(0, 0, 0, .8);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+.btn:hover { transform: translateY(-1px); }
+.btn:active { transform: translateY(1px) scale(.995); }
+.btn-primary {
+  background: linear-gradient(160deg,
+    color-mix(in srgb, var(--primary) 88%, white), var(--primary));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .55),
+              0 12px 26px -12px color-mix(in srgb, var(--primary) 70%, transparent);
+}
+.tabs {
+  background: var(--glass-soft);
+  border-color: var(--glass-border);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+}
+.tab.active {
+  background: var(--glass);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 4px 12px -8px rgba(0, 0, 0, .8);
+}
+.input, textarea.input, select.input {
+  background: color-mix(in srgb, var(--surface-2) 52%, transparent);
+  border-color: var(--glass-border);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+.toast {
+  background: var(--glass);
+  border-color: var(--glass-border);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
+}
+.empty .empty-mark {
+  text-shadow: 0 6px 14px rgba(0, 0, 0, .45), 0 -1px 0 rgba(255, 255, 255, .35);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body { animation: none !important; }
+  .brand-mark, .auth-mark { animation: none !important; }
+  .stat:hover, .btn:hover { transform: none; }
+}

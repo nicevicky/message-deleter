@@ -59,11 +59,12 @@ class FakeBot:
     username = "grouppilot_test_bot"
 
     def __init__(self, member_status=ChatMemberStatus.MEMBER, admins=None,
-                 delete_error=None):
+                 delete_error=None, linked_chat_id=None):
         self.calls = []
         self.member_status = member_status
         self.admins = admins or []
         self.delete_error = delete_error
+        self.linked_chat_id = linked_chat_id
 
     def names(self):
         return [name for name, _, _ in self.calls]
@@ -109,6 +110,10 @@ class FakeBot:
     async def get_chat_administrators(self, *args, **kwargs):
         self._record("get_chat_administrators", *args, **kwargs)
         return self.admins
+
+    async def get_chat(self, chat_id=None, **kwargs):
+        self._record("get_chat", chat_id, **kwargs)
+        return SimpleNamespace(id=int(chat_id or 0), linked_chat_id=self.linked_chat_id)
 
     async def answer_callback_query(self, *args, **kwargs):
         self._record("answer_callback_query", *args, **kwargs)
@@ -187,6 +192,8 @@ class HandlerTestCase(unittest.IsolatedAsyncioTestCase):
         self.original_app = main.ptb_application
         main.ptb_application = SimpleNamespace(bot=self.bot)
         self.addCleanup(setattr, main, "ptb_application", self.original_app)
+        main._linked_chat_cache.clear()
+        self.addCleanup(main._linked_chat_cache.clear)
 
     def message(self, **kwargs):
         message = make_message(self.chat, self.user, **kwargs)
@@ -270,6 +277,30 @@ class CaptchaHandlerTests(HandlerTestCase):
         self.assertNotIn("ban_chat_member", self.bot.names())
         self.db["set_captcha_status"].assert_not_awaited()
 
+    async def test_text_mode_keeps_send_permission(self):
+        self.settings = {
+            "captcha_enabled": True, "captcha_mode": "text", "captcha_timeout": 90,
+        }
+        started = await main.start_captcha(self.chat, self.user, self.context, self.settings)
+
+        self.assertTrue(started)
+        _, kwargs = self.db["restrict_member"].await_args
+        self.assertIs(kwargs.get("permissions"), main.TEXT_ONLY_PERMISSIONS)
+        self.assertTrue(main.TEXT_ONLY_PERMISSIONS.can_send_messages)
+
+    async def test_captcha_storage_failure_unmutes_and_alerts(self):
+        self.settings = {
+            "captcha_enabled": True, "captcha_mode": "button", "captcha_timeout": 90,
+        }
+        self.db["create_captcha"].return_value = False
+
+        started = await main.start_captcha(self.chat, self.user, self.context, self.settings)
+
+        self.assertFalse(started)
+        self.db["restore_member"].assert_awaited_once_with(self.chat.id, self.user.id)
+        self.db["alert_admins"].assert_awaited()
+        self.db["log_moderation"].assert_not_awaited()
+
     async def test_captcha_answer_from_another_user_is_rejected(self):
         self.db["get_captcha"].return_value = {
             "status": "pending", "answer": "ok", "attempts": 0,
@@ -286,6 +317,31 @@ class CaptchaHandlerTests(HandlerTestCase):
         await main.captcha_callback(Update(update_id=5, callback_query=query), self.context)
         self.db["set_captcha_status"].assert_not_awaited()
         self.db["restore_member"].assert_not_awaited()
+
+
+class AnonymousAdminTests(unittest.IsolatedAsyncioTestCase):
+    async def test_group_anonymous_bot_counts_as_admin(self):
+        context = SimpleNamespace(bot=SimpleNamespace())
+        self.assertTrue(await main.is_user_admin(
+            -1001234567890, main.ANONYMOUS_ADMIN_ID, context))
+
+
+class CaptchaExpiryTests(unittest.TestCase):
+    def test_aware_deadline_is_compared(self):
+        past = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        future = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
+        self.assertTrue(main.captcha_is_expired({"expires_at": past}))
+        self.assertFalse(main.captcha_is_expired({"expires_at": future}))
+
+    def test_z_suffix_and_naive_values_are_supported(self):
+        self.assertTrue(main.captcha_is_expired({
+            "expires_at": "2000-01-01T00:00:00Z"}))
+        self.assertFalse(main.captcha_is_expired({
+            "expires_at": "2999-01-01T00:00:00"}))
+
+    def test_unparseable_deadline_never_reports_expired(self):
+        self.assertFalse(main.captcha_is_expired({"expires_at": "not a date"}))
+        self.assertFalse(main.captcha_is_expired({}))
 
 
 class FloodTests(HandlerTestCase):
@@ -482,6 +538,19 @@ class ForwardAndChannelTests(HandlerTestCase):
         self.db["log_moderation"].assert_awaited_with(
             self.chat.id, "channel_message_blocked", target_id=channel.id,
             reason="channel is not a group admin")
+
+    async def test_linked_channel_can_post(self):
+        channel = Chat(id=-100555000333, type=ChatType.CHANNEL, title="Linked")
+        self.bot.linked_chat_id = channel.id
+        self.settings = {"block_forwards": True}
+        message = Message(
+            message_id=13, date=datetime.now(timezone.utc), chat=self.chat,
+            sender_chat=channel, text="linked channel post")
+        message.set_bot(self.bot)
+
+        await main.check_message(self.update(message), self.context)
+
+        self.assertNotIn("delete_message", self.bot.names())
 
     async def test_channel_group_admin_can_post(self):
         self.bot.member_status = ChatMemberStatus.ADMINISTRATOR
