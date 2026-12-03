@@ -982,14 +982,16 @@ async def require_group_admin(chat_id, user_id, context, action="settings") -> b
 
 # ── CAPTCHA sessions ─────────────────────────────────────────────────────────
 def _db_retry(label: str, call):
-    """Run a Supabase call, creating a missing table once and retrying."""
+    """Run a Supabase call, repairing a missing table/column once and retrying."""
     try:
         return call()
     except Exception as exc:
-        if not db_setup.is_missing_table(exc):
+        if not db_setup.has_schema_gap(exc):
             raise
         table = db_setup.missing_table_name(exc) or label
-        logger.warning(f"Missing table {table} during {label}; repairing once")
+        column = db_setup.missing_column_name(exc)
+        logger.warning(f"Missing schema object during {label} "
+                       f"({table}.{column or '*'}); repairing once")
         db_setup.repair_once(table)
         return call()
 
@@ -4168,6 +4170,8 @@ async def startup_event():
                 logger.info(f"Schema: created {', '.join(report['created_tables'])}")
             if report.get("missing_tables"):
                 logger.warning(f"Schema still missing: {', '.join(report['missing_tables'])}")
+            for table, cols in (report.get("missing_columns") or {}).items():
+                logger.warning(f"Schema still missing columns: {table}.{', '.join(cols)}")
             for err in report.get("errors", [])[:3]:
                 logger.warning(f"Schema statement failed ({err.get('code')}): {err.get('error')}")
     except Exception as e:
@@ -4411,6 +4415,35 @@ async def reject_join_api(request: Request):
 # ─────────────────────────────────────────────────────────────────────────────
 # DATABASE SETUP — /run-migration  (create missing tables, apply migrations)
 # ─────────────────────────────────────────────────────────────────────────────
+def probe_schema_via_rest() -> dict:
+    """Report missing tables/columns using only the PostgREST REST API."""
+    return db_setup.probe_schema_rest(SUPABASE_URL, SUPABASE_KEY)
+
+
+@app.get("/db-status")
+async def db_status(request: Request):
+    """Report which expected tables/columns are missing (read-only).
+
+    Protected by CRON_SECRET. Useful when a page reports a database error:
+    the response names the exact table or column that ``database/schema.sql``
+    will create. Never changes data.
+    """
+    if not _service_request_ok(request):
+        return Response(status_code=403)
+    probe = probe_schema_via_rest()
+    incomplete = bool(
+        probe["missing_tables"] or probe["missing_columns"] or probe["errors"]
+    )
+    payload = {
+        "status": "incomplete" if incomplete else "ok",
+        **probe,
+        "database_url_configured": bool(db_setup.database_url()),
+    }
+    if incomplete:
+        payload["detail"] = db_setup.setup_instructions()
+    return payload
+
+
 @app.api_route("/run-migration", methods=["GET", "POST"])
 async def run_migration(request: Request):
     """Create every table in database/schema.sql that is missing.
@@ -4421,6 +4454,18 @@ async def run_migration(request: Request):
     """
     if not _service_request_ok(request):
         return Response(status_code=403)
+    if not db_setup.database_url():
+        # No DDL connection: still tell the operator exactly what is missing.
+        probe = probe_schema_via_rest()
+        return JSONResponse(status_code=503, content={
+            "status": "needs_database_url",
+            "detail": db_setup.setup_instructions(),
+            "missing_tables": probe["missing_tables"],
+            "missing_columns": probe["missing_columns"],
+            "errors": probe["errors"],
+            "fix": "Run database/schema.sql in the Supabase SQL editor, or set "
+                   "DATABASE_URL and call this endpoint again.",
+        })
     try:
         report = db_setup.ensure_schema()
     except db_setup.SchemaError as e:
@@ -4430,15 +4475,19 @@ async def run_migration(request: Request):
         logger.error(f"Migration failed: {e}")
         return JSONResponse(status_code=500,
                             content={"status": "error", "detail": str(e)})
+    missing_columns = report.get("missing_columns") or {}
     payload = {
         "status": "ok" if report.get("ok") else "partial",
         "applied": report.get("applied", 0),
         "skipped": report.get("skipped", 0),
         "created_tables": report.get("created_tables", []),
         "missing_tables": report.get("missing_tables", []),
+        "missing_columns": missing_columns,
         "migrations": report.get("migrations", []),
         "errors": report.get("errors", [])[:5],
     }
+    if (report.get("missing_tables") or missing_columns) and not db_setup.database_url():
+        payload["detail"] = db_setup.setup_instructions()
     return payload
 
 

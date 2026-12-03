@@ -35,7 +35,7 @@ moderation.py        Flood/raid trackers, spam scoring, optional AI classifier
 ai.py                2026 Gemini client, prompt, continuation and message splitting
 api/main.py          Compatibility shim → re-exports main.app (no duplicated logic)
 database/schema.sql  Complete idempotent schema, indexes, RLS, RPC helpers
-database/migrations/ Additive upgrade for an existing database
+database/migrations/ Additive upgrades for an existing database
 database/rollback/   Reverses only the 2026 upgrade columns/tables
 assets/              Shared dashboard design system and client
 *.html               Dashboard pages (no database credentials)
@@ -59,9 +59,10 @@ shared between chats.
 2. Create a Supabase project.
 3. Create the tables. Either paste `database/schema.sql` into the Supabase SQL
    editor, or let the app do it for you — see **Database setup** below. For an
-   existing database the additive migration
-   `database/migrations/2026_12_security_upgrade.sql` only adds
-   columns/tables and never destroys data.
+   existing database both additive migrations
+   (`2026_12_security_upgrade.sql` and `2026_12_03_reconcile_columns.sql`) only
+   add columns, tables and indexes and never destroy data. Re-running
+   `schema.sql` on an existing project is safe and repairs its table shapes.
 4. Configure environment variables (see `.env.example`):
    - `TELEGRAM_BOT_TOKEN`
    - `SUPABASE_URL`, `SUPABASE_KEY` (service role, server only)
@@ -106,8 +107,10 @@ a cold start run the check once per process.
   curl -s "https://your-app.vercel.app/run-migration" -H "X-Cron-Secret: $CRON_SECRET"
   ```
 
-  It returns `created_tables`, `missing_tables`, `migrations` and any statement
-  errors.
+  It returns `created_tables`, `missing_tables`, `missing_columns` (table →
+  columns), `migrations` and any statement errors. Without `DATABASE_URL` it
+  answers `503 needs_database_url` with the exact missing tables/columns found
+  through the REST API, so you still know what to fix.
 * **Locally** —
 
   ```bash
@@ -121,13 +124,37 @@ not exists`), so **existing tables and rows are never touched** — only missing
 objects are created. Migrations in `database/migrations/` run once each and are
 recorded in `public.schema_migrations`. The runner finishes with
 `notify pgrst, 'reload schema'`, which clears the
-`PGRST205 ... could not find the table in the schema cache` error.
+`PGRST205 ... could not find the table in the schema cache` and
+`PGRST204 ... could not find the column ... in the schema cache` errors.
+
+`create table if not exists` does not add columns to a table that already
+exists, which is why an upgraded project kept answering `PGRST204` for columns
+such as `groups.captcha_mode` while the table itself was present.
+`database/schema.sql` therefore re-declares **every** column with
+`alter table ... add column if not exists`, and it creates the unique indexes
+the bot's `ON CONFLICT` upserts need (`join_requests`, `force_sub`,
+`channel_members`, `captcha_sessions`, `blocked_domains`, `trusted_domains`,
+`group_admins`, `automations`, `pending_deletions`, `group_stats_daily`,
+`group_members`, `banned_words`, `notes`) — without them PostgreSQL answers
+`42P10 there is no unique or exclusion constraint matching the ON CONFLICT
+specification`.
 
 The schema check also runs lazily: if any dashboard or bot query reports a
-missing table (`PGRST205` / `42P01`), the app creates the missing tables once
-and retries the query. Optional reads such as `group_stats_daily` degrade to
-empty analytics instead of failing a page, and writes return an actionable
-message naming the table and the fix instead of the raw PostgREST payload.
+missing table (`PGRST205` / `42P01`) **or a missing column** (`PGRST204` /
+`42703`), the app runs the schema once and retries the query. Optional reads
+such as `group_stats_daily` degrade to empty analytics instead of failing a
+page, and writes return an actionable message naming the table/column and the
+fix instead of the raw PostgREST payload.
+
+To see exactly what your database is missing without changing anything:
+
+```bash
+curl -s "https://your-app.vercel.app/db-status" -H "X-Cron-Secret: $CRON_SECRET"
+```
+
+It probes every expected table through the REST API and returns
+`missing_tables`, `missing_columns` and per-table errors. A `status: ok` means
+the database matches `database/schema.sql` exactly.
 
 On Vercel, `vercel.json` bundles `database/**` with the Python function
 (`includeFiles`), so `schema.sql` and the migrations are available at runtime.

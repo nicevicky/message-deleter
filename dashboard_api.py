@@ -47,59 +47,65 @@ def db():
 
 
 def _repair_and_retry(build, label: str):
-    """Run a query, creating missing tables and retrying once when needed.
+    """Run a query, repairing missing tables *and columns*, then retry once.
 
-    A missing table (PGRST205 from PostgREST, 42P01 from PostgreSQL) is not a
-    permanent condition: when ``DATABASE_URL`` is configured this triggers one
-    idempotent schema run and retries the query, so a project that never
-    applied ``database/schema.sql`` heals itself instead of showing the same
-    error on every page. Without ``DATABASE_URL`` the failure is translated
-    into an actionable 503 rather than the raw PostgREST payload.
+    A missing table (PGRST205 from PostgREST, 42P01 from PostgreSQL) or a
+    missing column (PGRST204 / 42703 — the usual symptom when an existing
+    table predates a schema upgrade) is not permanent: when ``DATABASE_URL`` is
+    configured this triggers one idempotent schema run and retries the query,
+    so a project that never applied ``database/schema.sql`` heals itself
+    instead of showing the same error on every page.
     """
     try:
         return build()
     except Exception as exc:
-        if not db_setup.is_missing_table(exc):
+        if not db_setup.has_schema_gap(exc):
             raise
         table = db_setup.missing_table_name(exc) or label
-        logger.warning(f"Missing table during {label}: {exc}")
+        column = db_setup.missing_column_name(exc)
+        logger.warning(f"Missing schema object during {label}: {exc}")
         if not db_setup.database_url():
             raise HTTPException(
-                status_code=503, detail=db_setup.setup_instructions(table)
+                status_code=503,
+                detail=db_setup.setup_instructions(table, column),
             ) from exc
         db_setup.repair_once(table)
         try:
             return build()
         except Exception as retry_exc:
-            if db_setup.is_missing_table(retry_exc):
+            if db_setup.has_schema_gap(retry_exc):
                 raise HTTPException(
                     status_code=503,
                     detail=db_setup.setup_instructions(
-                        db_setup.missing_table_name(retry_exc) or table),
+                        db_setup.missing_table_name(retry_exc) or table,
+                        db_setup.missing_column_name(retry_exc) or column,
+                    ),
                 ) from retry_exc
             raise
 
 
 def db_read(build, default, label: str):
-    """Read a table that may not exist yet; degrade instead of failing the page."""
+    """Read a table/column that may not exist yet; degrade instead of failing."""
     try:
         return _repair_and_retry(build, label)
     except HTTPException:
         return default
     except Exception as exc:
-        if db_setup.is_missing_table(exc):
-            logger.warning(f"Table unavailable ({label}): {exc}")
+        if db_setup.has_schema_gap(exc):
+            logger.warning(f"Schema object unavailable ({label}): {exc}")
             return default
         raise
 
 
 def db_error(exc: BaseException, label: str = "query") -> HTTPException:
     """Translate a database failure into a useful HTTP error."""
-    if db_setup.is_missing_table(exc):
+    if db_setup.has_schema_gap(exc):
         table = db_setup.missing_table_name(exc) or label
+        column = db_setup.missing_column_name(exc)
         db_setup.repair_once(table)
         return HTTPException(
-            status_code=503, detail=db_setup.setup_instructions(table)
+            status_code=503,
+            detail=db_setup.setup_instructions(table, column),
         )
     logger.warning(f"Database error ({label}): {exc}")
     return HTTPException(status_code=502, detail=f"Database error: {exc}")
@@ -322,12 +328,16 @@ async def update_group(chat_id: int, payload: GroupSettingsUpdate, uid: int = De
         raise HTTPException(status_code=400, detail="No editable fields supplied")
     try:
         db().table("groups").update(data).eq("chat_id", chat_id).execute()
+    except Exception as exc:
+        raise db_error(exc) from exc
+    # Audit logging must never make a saved setting look like a failure.
+    try:
         db().table("moderation_logs").insert({
             "chat_id": chat_id, "actor_id": uid, "action": "settings_updated",
             "metadata": {"fields": sorted(data.keys())},
         }).execute()
     except Exception as exc:
-        raise db_error(exc) from exc
+        logger.warning(f"settings audit log skipped: {exc}")
     return {"status": "ok", "updated": sorted(data.keys())}
 
 

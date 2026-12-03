@@ -52,6 +52,16 @@ MISSING_TABLE_MARKERS = (
     "does not exist",
 )
 
+# PostgREST's "column not in schema cache" and PostgreSQL's "undefined column".
+MISSING_COLUMN_MARKERS = (
+    "PGRST204",
+    "42703",
+    "Could not find the column",
+    "Could not find the '",
+    "column of '",
+    "column does not exist",
+)
+
 # Statement ran fine, nothing to do (object already present).
 SKIP_CODES = {"42P07", "42710", "42P06", "42723"}
 
@@ -92,15 +102,63 @@ def missing_table_name(exc: BaseException) -> Optional[str]:
     return match.group(1).lower() if match else None
 
 
-def setup_instructions(table: Optional[str] = None) -> str:
-    """Human-readable, actionable message for a missing table."""
-    subject = (f"Table public.{table} is missing" if table
-               else "The database schema is out of date")
+def is_missing_column(exc: BaseException) -> bool:
+    """True when ``exc`` means "that column is not there yet".
+
+    Covers PostgREST's stale schema cache (PGRST204) and PostgreSQL's undefined
+    column (42703). This is what an existing table hits after an upgrade adds a
+    column: the table is present, its shape is older than ``schema.sql``.
+    """
+    text = f"{type(exc).__name__}: {exc}"
+    code = getattr(exc, "code", None) or getattr(exc, "pgcode", None)
+    if isinstance(code, str) and code in ("PGRST204", "42703"):
+        return True
+    if any(marker in text for marker in ("PGRST204", "42703")):
+        return True
+    return any(marker in text for marker in MISSING_COLUMN_MARKERS)
+
+
+_MISSING_COLUMN_RES = (
+    # PostgREST: Could not find the 'captcha_mode' column of 'groups' in the schema cache
+    re.compile(r"Could not find the '([a-z0-9_]+)' column", re.I),
+    # PostgreSQL: column "captcha_mode" of relation "groups" does not exist
+    re.compile(r'column "([a-z0-9_]+)"', re.I),
+    # PostgreSQL: column groups.captcha_mode does not exist
+    re.compile(r"column [a-z0-9_]*\.([a-z0-9_]+) does not exist", re.I),
+)
+
+
+def missing_column_name(exc: BaseException) -> Optional[str]:
+    """Extract the column name from a missing-column error, if it names one."""
+    if not is_missing_column(exc):
+        return None
+    for pattern in _MISSING_COLUMN_RES:
+        match = pattern.search(str(exc))
+        if match:
+            return match.group(1).lower()
+    return None
+
+
+def has_schema_gap(exc: BaseException) -> bool:
+    """True for any error a schema run can fix (missing table or column)."""
+    return is_missing_table(exc) or is_missing_column(exc)
+
+
+def setup_instructions(table: Optional[str] = None,
+                       column: Optional[str] = None) -> str:
+    """Human-readable, actionable message for a missing schema object."""
+    if column and table:
+        subject = f"Column {column} is missing from public.{table}"
+    elif table:
+        subject = f"Table public.{table} is missing"
+    else:
+        subject = "The database schema is out of date"
     return (
-        f"{subject}. Add DATABASE_URL (Supabase → Project Settings → Database → "
-        "Connection string → URI) to the environment and restart the app, or call "
-        "GET /run-migration with the X-Cron-Secret header to create every missing "
-        "table. Existing tables and rows are never changed."
+        f"{subject}. Open database/schema.sql in the Supabase SQL editor and run "
+        "it (it only adds missing tables, columns and indexes), or add "
+        "DATABASE_URL (Project Settings → Database → Connection string → URI) "
+        "to the environment and call GET /run-migration with the X-Cron-Secret "
+        "header. Existing tables and rows are never changed."
     )
 
 
@@ -321,6 +379,148 @@ def expected_tables(sql: Optional[str] = None) -> List[str]:
         text, flags=re.I)))
 
 
+def expected_columns(sql: Optional[str] = None) -> Dict[str, set]:
+    """Table → column set declared by the schema (creates + reconciliations)."""
+    text = sql if sql is not None else SCHEMA_FILE.read_text(encoding="utf-8")
+    columns: Dict[str, set] = {}
+
+    for match in re.finditer(
+        r"create\s+table\s+(?:if\s+not\s+exists\s+)?public\.([a-z0-9_]+)\s*\((.*?)\n\);",
+        text, flags=re.I | re.S,
+    ):
+        table, body = match.group(1).lower(), match.group(2)
+        bucket = columns.setdefault(table, set())
+        for line in body.splitlines():
+            line = line.split("--")[0].strip().rstrip(",")
+            if not line:
+                continue
+            if line.lower().startswith(
+                    ("unique", "primary key", "constraint", "foreign", "check")):
+                continue
+            name = re.match(r"([a-z_][a-z0-9_]*)\s", line, flags=re.I)
+            if name:
+                bucket.add(name.group(1).lower())
+
+    for match in re.finditer(
+        r"alter\s+table\s+public\.([a-z0-9_]+)\s+add\s+column\s+if\s+not\s+exists\s+([a-z0-9_]+)",
+        text, flags=re.I,
+    ):
+        columns.setdefault(match.group(1).lower(), set()).add(match.group(2).lower())
+
+    return columns
+
+
+def existing_columns(conn) -> Dict[str, set]:
+    """Table → column set actually present in the ``public`` schema."""
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "select table_name, column_name from information_schema.columns "
+            "where table_schema = 'public'"
+        )
+        result: Dict[str, set] = {}
+        for table, column in cursor.fetchall():
+            result.setdefault(str(table).lower(), set()).add(str(column).lower())
+        return result
+    finally:
+        try:
+            cursor.close()
+        except Exception:  # pragma: no cover
+            pass
+
+
+def missing_columns(conn) -> Dict[str, List[str]]:
+    """Columns the schema declares but the database does not have yet."""
+    expected = expected_columns()
+    present = existing_columns(conn)
+    gaps: Dict[str, List[str]] = {}
+    for table, wanted in expected.items():
+        have = present.get(table.lower())
+        if not have:
+            continue  # the whole table is missing; reported separately
+        absent = sorted(wanted - have)
+        if absent:
+            gaps[table] = absent
+    return gaps
+
+
+def _postgrest_error(response) -> RuntimeError:
+    """Turn a PostgREST error response into an exception the helpers recognise."""
+    try:
+        body = response.json()
+    except Exception:  # pragma: no cover - non-JSON error body
+        body = {"message": response.text[:300]}
+    if not isinstance(body, dict):
+        body = {"message": str(body)[:300]}
+    message = body.get("message") or response.text[:300]
+    code = body.get("code") or f"HTTP{response.status_code}"
+    return RuntimeError(f"{{'message': {message!r}, 'code': {code!r}}}")
+
+
+def probe_schema_rest(supabase_url: Optional[str] = None,
+                      supabase_key: Optional[str] = None,
+                      timeout: float = 5.0) -> Dict[str, Any]:
+    """Report missing tables/columns using only the PostgREST REST API.
+
+    No ``DATABASE_URL`` is needed. PostgREST validates every requested column
+    against its schema cache, so asking for the full expected column list makes
+    it name the first column that does not exist (PGRST204). That column is
+    dropped and the request retried, so one or two calls per table report the
+    complete gap. A circuit breaker stops after a few connection failures so an
+    unreachable project answers in a couple of seconds instead of minutes.
+    """
+    import httpx
+
+    url = (supabase_url or os.getenv("SUPABASE_URL") or "").rstrip("/")
+    key = supabase_key or os.getenv("SUPABASE_KEY") or ""
+    report: Dict[str, Any] = {
+        "missing_tables": [], "missing_columns": {}, "errors": {},
+    }
+    if not url or not key:
+        report["errors"]["config"] = "SUPABASE_URL / SUPABASE_KEY are not set"
+        return report
+
+    headers = {"apikey": key, "Authorization": f"Bearer {key}"}
+    connection_failures = 0
+    with httpx.Client(timeout=timeout, headers=headers) as client:
+        for table, columns in sorted(expected_columns().items()):
+            wanted = sorted(columns)
+            missing: List[str] = []
+            for _ in range(len(wanted) + 1):
+                if not wanted:
+                    break
+                try:
+                    response = client.get(
+                        f"{url}/rest/v1/{table}",
+                        params={"select": ",".join(wanted), "limit": "1"},
+                    )
+                except Exception as exc:  # connection refused, DNS, timeout
+                    report["errors"][table] = str(exc)[:200]
+                    connection_failures += 1
+                    break
+                if response.status_code < 400:
+                    break
+                exc = _postgrest_error(response)
+                column = missing_column_name(exc)
+                if column and column in wanted:
+                    missing.append(column)
+                    wanted.remove(column)
+                    continue
+                if is_missing_table(exc):
+                    report["missing_tables"].append(table)
+                else:
+                    report["errors"][table] = str(exc)[:300]
+                break
+            if missing:
+                report["missing_columns"][table] = sorted(missing)
+            if connection_failures >= 3 and not report["missing_columns"]:
+                report["errors"]["probe"] = (
+                    "stopped early: the Supabase REST endpoint is unreachable "
+                    f"({connection_failures} connection failures)")
+                break
+    return report
+
+
 def _migration_files() -> List[Path]:
     if not MIGRATIONS_DIR.is_dir():
         return []
@@ -407,6 +607,7 @@ def ensure_schema(url: Optional[str] = None, include_migrations: bool = True,
         after = set(report["tables"])
         report["created_tables"] = sorted(after - before)
         report["missing_tables"] = sorted(set(expected_tables()) - after)
+        report["missing_columns"] = missing_columns(conn)
 
         # Make PostgREST drop the stale schema cache (PGRST205).
         cursor = conn.cursor()
@@ -424,7 +625,11 @@ def ensure_schema(url: Optional[str] = None, include_migrations: bool = True,
         except Exception:  # pragma: no cover
             pass
 
-    report["ok"] = not report["errors"] and not report.get("missing_tables")
+    report["ok"] = (
+        not report["errors"]
+        and not report.get("missing_tables")
+        and not report.get("missing_columns")
+    )
     return report
 
 
@@ -460,6 +665,9 @@ def repair_once(table: Optional[str] = None, cooldown: float = 300.0) -> bool:
             if report.get("missing_tables"):
                 logger.warning("Schema repair still missing: %s",
                                ", ".join(report["missing_tables"]))
+            for table, cols in (report.get("missing_columns") or {}).items():
+                logger.warning("Schema repair still missing columns: %s.%s",
+                               table, ", ".join(cols))
         _last_repair.update({"at": now, "ok": ok, "table": table})
         return ok
 
@@ -493,6 +701,7 @@ def status(url: Optional[str] = None) -> Dict[str, Any]:
     conn, driver = _connect(target)
     try:
         present = table_names(conn)
+        gaps = missing_columns(conn)
     finally:
         try:
             conn.close()
@@ -503,7 +712,8 @@ def status(url: Optional[str] = None) -> Dict[str, Any]:
         "driver": driver,
         "present": present,
         "missing": sorted(set(expected) - set(present)),
-        "ok": not (set(expected) - set(present)),
+        "missing_columns": gaps,
+        "ok": not (set(expected) - set(present)) and not gaps,
     }
 
 
